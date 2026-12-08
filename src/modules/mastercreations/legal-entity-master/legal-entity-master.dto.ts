@@ -1,7 +1,8 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsNotEmpty, IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
+import { IsBoolean, IsIn, IsNotEmpty, IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
 import { PAN_PATTERN } from '../../../common/utils/gst.util';
+import { CONSTITUTION_VALUES, ConstitutionOfBusiness } from './legal-entity-master.interface';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 const upper = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toUpperCase() : value);
@@ -32,6 +33,11 @@ export class CreateLegalEntityMasterDto {
   @Transform(upper)
   @Length(21, 21)
   cin?: string;
+
+  @ApiPropertyOptional({ enum: CONSTITUTION_VALUES, example: 'sole_proprietorship' })
+  @IsOptional()
+  @IsIn(CONSTITUTION_VALUES)
+  constitution_of_business?: ConstitutionOfBusiness;
 }
 
 export class UpdateLegalEntityMasterDto extends PartialType(CreateLegalEntityMasterDto) {

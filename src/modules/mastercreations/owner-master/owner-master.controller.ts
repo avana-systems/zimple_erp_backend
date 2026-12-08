@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { OwnerAuthUser } from '../../../common/auth/auth-user.interface';
 import { CurrentUser } from '../../../common/auth/decorators';
+import { ApiErrorResponse } from '../../../common/decorators/api-envelope.decorator';
 import { ChangePasswordDto, UpdateOwnerProfileDto } from './owner-master.dto';
 import { OwnerMasterService } from './owner-master.service';
 
@@ -20,7 +21,12 @@ export class OwnerMasterController {
   }
 
   @Patch()
-  @ApiOperation({ summary: 'Update owner profile (name, WhatsApp, address)' })
+  @ApiOperation({ summary: 'Update owner profile (name, username, WhatsApp, address); "Back to Owner Registration"' })
+  @ApiErrorResponse(400, ['WHATSAPP_INVALID'], {
+    message: 'Invalid WhatsApp number',
+    details: { code: 'WHATSAPP_INVALID', field: 'whatsapp_number' },
+  })
+  @ApiErrorResponse(409, ['USERNAME_TAKEN'], { message: 'This username is already taken', details: { code: 'USERNAME_TAKEN' } })
   update(@CurrentUser() user: OwnerAuthUser, @Body() dto: UpdateOwnerProfileDto) {
     return this.owners.updateProfile(user, dto);
   }

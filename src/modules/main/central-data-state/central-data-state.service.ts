@@ -10,6 +10,10 @@ export class CentralDataStateService {
     return this.stateModel.findAll({ order: [['state_name', 'ASC']] });
   }
 
+  findByCode(stateCode: string): Promise<CentralDataStateModel | null> {
+    return this.stateModel.findByPk(stateCode);
+  }
+
   async assertExists(stateCode: string): Promise<void> {
     if (!(await this.stateModel.findByPk(stateCode))) {
       throw new BadRequestException({ message: `Unknown state code "${stateCode}"`, details: { code: 'STATE_UNKNOWN' } });

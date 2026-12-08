@@ -1,9 +1,17 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  InternalServerErrorException,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
 import { Op } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { BusinessAuthUser, OwnerAuthUser } from '../../../common/auth/auth-user.interface';
 import { BusinessSeedRegistry } from '../../../common/business-seed/business-seed.registry';
+import { parseGstin } from '../../../common/utils/gst.util';
 import { toE164 } from '../../../common/utils/phone.util';
 import { FinancialYearService } from '../../accounts/financial-year/financial-year.service';
 import { CentralDataPlanService } from '../../main/central-data-plan/central-data-plan.service';
@@ -11,6 +19,7 @@ import { CentralDataStateService } from '../../main/central-data-state/central-d
 import { BusinessSubscriptionService } from '../business-subscription/business-subscription.service';
 import { EmployeeMasterService } from '../employee-master/employee-master.service';
 import { GstRegistrationService } from '../gst-registration/gst-registration.service';
+import { CONSTITUTIONS_OF_BUSINESS } from '../legal-entity-master/legal-entity-master.interface';
 import { LegalEntityMasterService } from '../legal-entity-master/legal-entity-master.service';
 import { LocationMasterService } from '../location-master/location-master.service';
 import { LocationTypeService } from '../location-type/location-type.service';
@@ -19,8 +28,21 @@ import { OwnerMasterService } from '../owner-master/owner-master.service';
 import { TokenPair } from '../owner-session/owner-session.interface';
 import { OwnerSessionService } from '../owner-session/owner-session.service';
 import { RegisterBusinessDto, UpdateBusinessProfileDto } from './business-master.dto';
-import { BusinessRegistrationResult, BusinessStatus, SetupStatus, SetupStep } from './business-master.interface';
+import {
+  BusinessRegistrationResult,
+  BusinessStatus,
+  GstinLookupResult,
+  INDUSTRY_CATEGORIES,
+  POS_COUNTER_RANGES,
+  PRIMARY_LOCATION_NAME,
+  PRIMARY_LOCATION_TYPE_NAME,
+  SetupStatus,
+  SetupStep,
+} from './business-master.interface';
 import { BusinessMasterModel } from './business-master.model';
+
+/** Today's date (YYYY-MM-DD) in the business's time zone. */
+const todayIn = (timeZone: string): string => new Intl.DateTimeFormat('en-CA', { timeZone }).format(new Date());
 
 @Injectable()
 export class BusinessMasterService {
@@ -44,8 +66,9 @@ export class BusinessMasterService {
   // ---------- registration & switching (owner) ----------
 
   /**
-   * Business Registration: creates the business owned by the caller, copies the starter location
-   * types, starts a trial on the chosen plan and re-binds the session — all in one transaction.
+   * Business Registration (Business Details screen), all in one transaction:
+   * business → per-business defaults → plan trial → legal entity → GST registration (if any)
+   * → "Primary Office" location at the registered address → session re-bound to the business.
    */
   async register(auth: OwnerAuthUser, dto: RegisterBusinessDto): Promise<BusinessRegistrationResult> {
     const owner = await this.owners.findById(auth.ownerId);
@@ -54,16 +77,32 @@ export class BusinessMasterService {
       throw new ForbiddenException({ message: 'Verify your account before registering a business', details: { code: 'ACCOUNT_NOT_VERIFIED' } });
     }
 
+    const gst = dto.has_gstin === false ? null : this.checkGstin(dto);
+
+    await this.states.assertExists(dto.state_code);
+
     const plan = await this.plans.getActiveByCode(dto.plan_code);
+    const timeZone = dto.time_zone ?? 'Asia/Kolkata';
 
     return this.sequelize.transaction(async (transaction) => {
       const business = await this.businessModel.create(
         {
           owner_id: owner.id,
-          business_name: dto.business_name.trim(),
+          business_name: dto.business_name,
           status: BusinessStatus.Onboarding,
           currency_code: dto.currency_code?.toUpperCase() ?? 'INR',
-          time_zone: dto.time_zone ?? 'Asia/Kolkata',
+          time_zone: timeZone,
+          email: owner.email,
+          mobile: owner.mobile,
+          whatsapp: owner.whatsapp,
+          address1: dto.address1,
+          address2: dto.address2 || null,
+          city: dto.city,
+          district: dto.city,
+          pin: dto.pin,
+          state_code: dto.state_code,
+          industry_category: dto.industry_category,
+          pos_counter_range: dto.pos_counter_range,
         },
         { transaction },
       );
@@ -73,14 +112,138 @@ export class BusinessMasterService {
       await this.seeds.seedAll(business.id, owner.id, transaction);
 
       const subscription = await this.subscriptions.startTrial(business.id, plan, dto.billing_cycle ?? 'monthly', transaction);
+      const asBusiness: BusinessAuthUser = { ...auth, businessId: business.id };
+
+      const legalEntity = await this.legalEntities.createInTransaction(
+        asBusiness,
+        {
+          legal_name: dto.business_name,
+          trade_name: dto.business_name,
+          pan: dto.pan,
+          constitution_of_business: dto.constitution_of_business,
+        },
+        transaction,
+      );
+
+      const gstRegistration = gst
+        ? await this.gstRegistrations.createInTransaction(
+            asBusiness,
+            legalEntity.id,
+            {
+              gstin: gst.gstin,
+              registration_type: dto.gst_registration_type ?? 'regular',
+              einvoice_enabled: dto.einvoice_ewaybill_enabled ?? false,
+              ewaybill_enabled: dto.einvoice_ewaybill_enabled ?? false,
+              effective_from: todayIn(timeZone),
+            },
+            transaction,
+          )
+        : null;
+
+      const officeType = await this.locationTypes.findByName(business.id, PRIMARY_LOCATION_TYPE_NAME, transaction);
+
+      if (!officeType) {
+        throw new InternalServerErrorException(`Location type "${PRIMARY_LOCATION_TYPE_NAME}" is missing from central data`);
+      }
+
+      const primaryLocation = await this.locations.createInTransaction(
+        asBusiness,
+        {
+          location_name: PRIMARY_LOCATION_NAME,
+          location_type_id: officeType.id,
+          legal_entity_master_id: legalEntity.id,
+          gst_registration_id: gstRegistration?.id,
+          state_code: dto.state_code,
+          email: owner.email ?? undefined,
+          phone: owner.mobile ?? undefined,
+          whatsapp: owner.whatsapp ?? undefined,
+          address: [dto.address1, dto.address2].filter(Boolean).join(', '),
+          city: dto.city,
+          district: dto.city,
+          pin: dto.pin,
+        },
+        transaction,
+      );
+
+      await owner.update({ business_registration_draft: null }, { transaction });
+
       const tokens = await this.sessions.bindBusiness(auth.sessionId, business.id, transaction);
 
       return {
         business,
+        legal_entity: legalEntity,
+        gst_registration: gstRegistration,
+        primary_location: primaryLocation,
         subscription: { status: subscription.status, plan_code: plan.plan_code, trial_ends_at: subscription.trial_ends_at },
         tokens,
       };
     });
+  }
+
+  /** GSTIN must be valid (format + check digit) and agree with the PAN and state entered on the form. */
+  private checkGstin(dto: RegisterBusinessDto): NonNullable<ReturnType<typeof parseGstin>> {
+    const gst = parseGstin(dto.gstin ?? '');
+
+    if (!gst) throw new BadRequestException({ message: 'Invalid GSTIN (check digit)', details: { code: 'GSTIN_INVALID', field: 'gstin' } });
+
+    if (gst.pan !== dto.pan) {
+      throw new BadRequestException({ message: 'PAN must match GSTIN characters 3–12', details: { code: 'GSTIN_PAN_MISMATCH', field: 'pan' } });
+    }
+
+    if (gst.stateCode !== dto.state_code) {
+      throw new BadRequestException({
+        message: "State must match the GSTIN's state code",
+        details: { code: 'GSTIN_STATE_MISMATCH', field: 'state_code', expected: gst.stateCode },
+      });
+    }
+
+    return gst;
+  }
+
+  /** "Auto-fetch from GST Portal": validates the GSTIN and returns what it encodes (state, PAN). */
+  async lookupGstin(raw: string): Promise<GstinLookupResult> {
+    const gst = parseGstin(raw);
+
+    if (!gst) throw new BadRequestException({ message: 'Invalid GSTIN', details: { code: 'GSTIN_INVALID', field: 'gstin' } });
+
+    const state = await this.states.findByCode(gst.stateCode);
+
+    return { gstin: gst.gstin, valid: true, state_code: gst.stateCode, state_name: state?.state_name ?? null, pan: gst.pan, portal_details: null };
+  }
+
+  /** Dropdown values for the Business Details screen. */
+  registrationOptions() {
+    return {
+      constitutions_of_business: CONSTITUTIONS_OF_BUSINESS,
+      industry_categories: INDUSTRY_CATEGORIES,
+      pos_counter_ranges: POS_COUNTER_RANGES,
+      gst_registration_types: [
+        { value: 'regular', label: 'Regular' },
+        { value: 'composition', label: 'Composition Scheme' },
+      ],
+    };
+  }
+
+  // ---------- "Save as Draft" (Business Details) ----------
+
+  async getRegistrationDraft(ownerId: string): Promise<{ draft: Record<string, unknown> | null }> {
+    const owner = await this.owners.getById(ownerId);
+
+    return { draft: owner.business_registration_draft };
+  }
+
+  async saveRegistrationDraft(ownerId: string, draft: Record<string, unknown>): Promise<{ draft: Record<string, unknown> }> {
+    const owner = await this.owners.getById(ownerId);
+
+    await owner.update({ business_registration_draft: draft });
+
+    return { draft };
+  }
+
+  async clearRegistrationDraft(ownerId: string): Promise<void> {
+    const owner = await this.owners.getById(ownerId);
+
+    await owner.update({ business_registration_draft: null });
   }
 
   /** Businesses the owner can open (not closed) — drives the business picker after login. */

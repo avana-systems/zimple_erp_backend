@@ -5,13 +5,22 @@ import { IOwnerMaster, IOwnerMasterCreation, OwnerStatus } from './owner-master.
 /** mastercreations.owner_master — a business owner and their login (client OwnerMaster). */
 @Table({ schema: 'mastercreations', tableName: 'owner_master' })
 export class OwnerMasterModel extends BaseModel<IOwnerMaster, IOwnerMasterCreation> implements IOwnerMaster {
-  protected static protectedAttributes = ['password_hash', 'mfa_secret_enc', 'failed_login_count', 'locked_until'];
+  protected static protectedAttributes = [
+    'password_hash',
+    'mfa_secret_enc',
+    'failed_login_count',
+    'locked_until',
+    'business_registration_draft',
+  ];
 
   @Column({ type: DataType.TEXT, allowNull: false })
   declare first_name: string;
 
   @Column(DataType.TEXT)
   declare last_name: string | null;
+
+  @Column(DataType.CITEXT)
+  declare username: string | null;
 
   @Column(DataType.CITEXT)
   declare email: string | null;
@@ -21,6 +30,11 @@ export class OwnerMasterModel extends BaseModel<IOwnerMaster, IOwnerMasterCreati
 
   @Column(DataType.STRING(15))
   declare whatsapp: string | null;
+
+  /** "WhatsApp number is same as mobile": whatsapp then mirrors mobile. */
+  @Default(true)
+  @Column({ type: DataType.BOOLEAN, allowNull: false })
+  declare is_whatsapp_same: boolean;
 
   @Column(DataType.TEXT)
   declare password_hash: string | null;
@@ -76,4 +90,10 @@ export class OwnerMasterModel extends BaseModel<IOwnerMaster, IOwnerMasterCreati
 
   @Column(DataType.DATE)
   declare last_login_at: Date | null;
+
+  @Column(DataType.DATE)
+  declare terms_accepted_at: Date | null;
+
+  @Column(DataType.JSONB)
+  declare business_registration_draft: Record<string, unknown> | null;
 }

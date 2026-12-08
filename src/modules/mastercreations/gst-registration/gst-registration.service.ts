@@ -44,40 +44,48 @@ export class GstRegistrationService {
    * Validates the GSTIN (format + check digit), takes the state from its first two digits and checks
    * its embedded PAN against the legal entity's PAN (or fills the PAN in when the entity has none).
    */
-  async create(auth: BusinessAuthUser, legalEntityId: string, dto: CreateGstRegistrationDto): Promise<GstRegistrationModel> {
+  create(auth: BusinessAuthUser, legalEntityId: string, dto: CreateGstRegistrationDto): Promise<GstRegistrationModel> {
+    return this.sequelize.transaction((transaction) => this.createInTransaction(auth, legalEntityId, dto, transaction));
+  }
+
+  /** Same as create, inside the caller's transaction (used by Business Registration). */
+  async createInTransaction(
+    auth: BusinessAuthUser,
+    legalEntityId: string,
+    dto: CreateGstRegistrationDto,
+    transaction: Transaction,
+  ): Promise<GstRegistrationModel> {
     const parsed = parseGstin(dto.gstin);
 
     if (!parsed) throw new BadRequestException({ message: 'Invalid GSTIN', details: { code: 'GSTIN_INVALID' } });
 
     await this.states.assertExists(parsed.stateCode);
 
-    return this.sequelize.transaction(async (transaction) => {
-      const entity = await this.entities.get(auth.businessId, legalEntityId, transaction);
+    const entity = await this.entities.get(auth.businessId, legalEntityId, transaction);
 
-      if (entity.pan && entity.pan !== parsed.pan) {
-        throw new BadRequestException({ message: 'GSTIN does not belong to this legal entity (PAN differs)', details: { code: 'GSTIN_PAN_MISMATCH' } });
-      }
+    if (entity.pan && entity.pan !== parsed.pan) {
+      throw new BadRequestException({ message: 'GSTIN does not belong to this legal entity (PAN differs)', details: { code: 'GSTIN_PAN_MISMATCH' } });
+    }
 
-      if (!entity.pan) await entity.update({ pan: parsed.pan, updated_by: auth.actorId }, { transaction });
+    if (!entity.pan) await entity.update({ pan: parsed.pan, updated_by: auth.actorId }, { transaction });
 
-      return this.gstModel.create(
-        {
-          business_id: auth.businessId,
-          legal_entity_master_id: entity.id,
-          gst_registration_code: await nextBusinessCode(
-            this.sequelize, transaction, 'mastercreations.gst_registration', 'gst_registration_code', auth.businessId,
-          ),
-          gstin: parsed.gstin,
-          state_code: parsed.stateCode,
-          registration_type: dto.registration_type ?? 'regular',
-          einvoice_enabled: dto.einvoice_enabled ?? false,
-          ewaybill_enabled: dto.ewaybill_enabled ?? false,
-          effective_from: dto.effective_from,
-          created_by: auth.actorId,
-        },
-        { transaction },
-      );
-    });
+    return this.gstModel.create(
+      {
+        business_id: auth.businessId,
+        legal_entity_master_id: entity.id,
+        gst_registration_code: await nextBusinessCode(
+          this.sequelize, transaction, 'mastercreations.gst_registration', 'gst_registration_code', auth.businessId,
+        ),
+        gstin: parsed.gstin,
+        state_code: parsed.stateCode,
+        registration_type: dto.registration_type ?? 'regular',
+        einvoice_enabled: dto.einvoice_enabled ?? false,
+        ewaybill_enabled: dto.ewaybill_enabled ?? false,
+        effective_from: dto.effective_from,
+        created_by: auth.actorId,
+      },
+      { transaction },
+    );
   }
 
   async update(auth: BusinessAuthUser, id: string, dto: UpdateGstRegistrationDto): Promise<GstRegistrationModel> {

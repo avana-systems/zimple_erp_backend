@@ -1,40 +1,78 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsIn, IsNotEmpty, IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
+import {
+  Equals,
+  IsBoolean,
+  IsEmail,
+  IsIn,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Length,
+  Matches,
+  MaxLength,
+  ValidateIf,
+} from 'class-validator';
 import { IsPassword } from '../../../common/auth/password.decorator';
+import { USERNAME_PATTERN, USERNAME_RULES } from '../../../common/utils/username.util';
 
 const trimLower = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toLowerCase() : value);
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
+const collapse = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : value);
 
+/** Owner Registration screen (step 1 of 2). The plan picked on the header is sent with step 2. */
 export class SignupDto {
-  @ApiProperty({ example: 'Aditya' })
-  @Transform(trim)
+  @ApiProperty({ example: 'Vikram Malhotra', description: 'Full name; split into first_name / last_name at the first space' })
+  @Transform(collapse)
   @IsString()
   @IsNotEmpty()
-  @MaxLength(80)
-  first_name!: string;
+  @MaxLength(160)
+  name!: string;
 
-  @ApiPropertyOptional({ example: 'Kumar' })
-  @IsOptional()
-  @Transform(trim)
-  @IsString()
-  @MaxLength(80)
-  last_name?: string;
+  @ApiProperty({ example: 'vikram', description: USERNAME_RULES })
+  @Transform(trimLower)
+  @Matches(USERNAME_PATTERN, { message: `username must be ${USERNAME_RULES}` })
+  username!: string;
 
-  @ApiProperty({ example: 'owner@example.com' })
+  @ApiProperty({ example: 'vikram@company.com' })
   @Transform(trimLower)
   @IsEmail()
   @MaxLength(254)
   email!: string;
 
-  @ApiPropertyOptional({ example: '9845012345', description: 'Indian 10-digit or +E.164' })
+  @ApiPropertyOptional({ example: 'India', default: 'India', description: 'Country / Region' })
   @IsOptional()
+  @Transform(trim)
   @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  country?: string;
+
+  @ApiProperty({ example: '+91 98765 43210', description: 'Mobile with country code (+91…), or a 10-digit Indian number' })
+  @IsString()
+  @IsNotEmpty()
   @MaxLength(20)
-  mobile?: string;
+  mobile!: string;
+
+  @ApiPropertyOptional({ default: true, description: '"WhatsApp number is same as mobile" checkbox; saved on the account' })
+  @IsOptional()
+  @IsBoolean()
+  is_whatsapp_same?: boolean;
+
+  @ApiPropertyOptional({
+    example: '+91 98765 00000',
+    description: 'Required when is_whatsapp_same is false. When true the mobile number is used instead (a number sent anyway must still be valid)',
+  })
+  @ValidateIf((o: SignupDto) => o.is_whatsapp_same === false || o.whatsapp_number !== undefined)
+  @Matches(/^\+?[\d\s-]{8,20}$/, { message: 'whatsapp_number is required when is_whatsapp_same is false, as a phone number' })
+  whatsapp_number?: string;
 
   @IsPassword('Password')
   password!: string;
+
+  @ApiProperty({ example: true, description: 'Terms of Service, Privacy Policy and SMS/WhatsApp business alerts' })
+  @Equals(true, { message: 'You must accept the Terms of Service and Privacy Policy' })
+  accept_terms!: boolean;
 }
 
 export class VerifyEmailDto {
@@ -66,7 +104,7 @@ export class ResendOtpDto {
 }
 
 export class LoginDto {
-  @ApiProperty({ example: 'owner@example.com', description: 'Email or mobile number' })
+  @ApiProperty({ example: 'vikram@company.com', description: 'Email, mobile number or username' })
   @Transform(trim)
   @IsString()
   @IsNotEmpty()

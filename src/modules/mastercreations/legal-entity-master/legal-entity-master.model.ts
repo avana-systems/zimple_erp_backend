@@ -1,6 +1,6 @@
 import { Column, DataType, Default, Table } from 'sequelize-typescript';
 import { BusinessBaseModel } from '../../../common/models/business-base.model';
-import { ILegalEntityMaster, ILegalEntityMasterCreation } from './legal-entity-master.interface';
+import { ConstitutionOfBusiness, ILegalEntityMaster, ILegalEntityMasterCreation } from './legal-entity-master.interface';
 
 /** mastercreations.legal_entity_master — a company with its own books, PAN and GST registrations. */
 @Table({ schema: 'mastercreations', tableName: 'legal_entity_master', version: true })
@@ -22,6 +22,9 @@ export class LegalEntityMasterModel
 
   @Column(DataType.STRING(21))
   declare cin: string | null;
+
+  @Column(DataType.TEXT)
+  declare constitution_of_business: ConstitutionOfBusiness | null;
 
   @Default(true)
   @Column({ type: DataType.BOOLEAN, allowNull: false })

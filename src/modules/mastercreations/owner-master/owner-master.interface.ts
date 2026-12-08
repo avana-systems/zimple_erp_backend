@@ -10,9 +10,11 @@ export interface IOwnerMaster {
   id: string;
   first_name: string;
   last_name: string | null;
+  username: string | null;
   email: string | null;
   mobile: string | null;
   whatsapp: string | null;
+  is_whatsapp_same: boolean;
   password_hash: string | null;
   mfa_secret_enc: Buffer | null;
   mfa_enabled: boolean;
@@ -30,12 +32,29 @@ export interface IOwnerMaster {
   locked_until: Date | null;
   password_changed_at: Date | null;
   last_login_at: Date | null;
+  terms_accepted_at: Date | null;
+  business_registration_draft: Record<string, unknown> | null;
   created_at: Date;
   updated_at: Date;
 }
 
 export type IOwnerMasterCreation = Pick<IOwnerMaster, 'first_name'> &
-  Partial<Pick<IOwnerMaster, 'last_name' | 'email' | 'mobile' | 'password_hash' | 'status' | 'password_changed_at'>>;
+  Partial<
+    Pick<
+      IOwnerMaster,
+      | 'last_name'
+      | 'username'
+      | 'email'
+      | 'mobile'
+      | 'whatsapp'
+      | 'is_whatsapp_same'
+      | 'country'
+      | 'password_hash'
+      | 'status'
+      | 'password_changed_at'
+      | 'terms_accepted_at'
+    >
+  >;
 
 /** The business the session is working in, as shown on /me. */
 export interface ActiveBusinessSummary {

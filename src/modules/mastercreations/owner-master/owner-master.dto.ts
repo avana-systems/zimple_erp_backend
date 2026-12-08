@@ -1,8 +1,10 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { IsBoolean, IsNotEmpty, IsOptional, IsString, Matches, MaxLength, ValidateIf } from 'class-validator';
 import { IsPassword } from '../../../common/auth/password.decorator';
+import { USERNAME_PATTERN, USERNAME_RULES } from '../../../common/utils/username.util';
 
+const trimLower = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toLowerCase() : value);
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 
 /** Owner profile fields (client OwnerMaster). Email and mobile change through verification, not here. */
@@ -22,11 +24,24 @@ export class UpdateOwnerProfileDto {
   @MaxLength(80)
   last_name?: string;
 
-  @ApiPropertyOptional({ example: '+919845012345' })
+  @ApiPropertyOptional({ example: 'vikram', description: USERNAME_RULES })
   @IsOptional()
-  @IsString()
-  @MaxLength(15)
-  whatsapp?: string;
+  @Transform(trimLower)
+  @Matches(USERNAME_PATTERN, { message: `username must be ${USERNAME_RULES}` })
+  username?: string;
+
+  @ApiPropertyOptional({ description: '"WhatsApp number is same as mobile". true copies the mobile number into WhatsApp' })
+  @IsOptional()
+  @IsBoolean()
+  is_whatsapp_same?: boolean;
+
+  @ApiPropertyOptional({
+    example: '+91 98765 00000',
+    description: 'Required when is_whatsapp_same is false. Sent on its own, it switches is_whatsapp_same off (on if it equals the mobile number)',
+  })
+  @ValidateIf((o: UpdateOwnerProfileDto) => o.is_whatsapp_same === false || o.whatsapp_number !== undefined)
+  @Matches(/^\+?[\d\s-]{8,20}$/, { message: 'whatsapp_number is required when is_whatsapp_same is false, as a phone number' })
+  whatsapp_number?: string;
 
   @ApiPropertyOptional()
   @IsOptional()

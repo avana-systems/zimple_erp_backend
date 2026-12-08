@@ -51,6 +51,10 @@ export class LocationTypeService {
     return type;
   }
 
+  findByName(businessId: string, name: string, transaction?: Transaction): Promise<LocationTypeModel | null> {
+    return this.typeModel.findOne({ where: { business_id: businessId, location_type_name: name }, transaction });
+  }
+
   create(auth: BusinessAuthUser, dto: CreateLocationTypeDto): Promise<LocationTypeModel> {
     return this.sequelize.transaction(async (transaction) =>
       this.typeModel.create(

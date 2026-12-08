@@ -40,21 +40,28 @@ export class LegalEntityMasterService implements OnModuleInit {
   }
 
   create(auth: BusinessAuthUser, dto: CreateLegalEntityMasterDto): Promise<LegalEntityMasterModel> {
-    return this.sequelize.transaction(async (transaction) => {
-      await this.subscriptions.assertWithinLimit(auth.businessId, 'legal_entities', 1, transaction);
+    return this.sequelize.transaction((transaction) => this.createInTransaction(auth, dto, transaction));
+  }
 
-      return this.entityModel.create(
-        {
-          ...dto,
-          business_id: auth.businessId,
-          legal_entity_master_code: await nextBusinessCode(
-            this.sequelize, transaction, 'mastercreations.legal_entity_master', 'legal_entity_master_code', auth.businessId,
-          ),
-          created_by: auth.actorId,
-        },
-        { transaction },
-      );
-    });
+  /** Same as create, inside the caller's transaction (used by Business Registration). */
+  async createInTransaction(
+    auth: BusinessAuthUser,
+    dto: CreateLegalEntityMasterDto,
+    transaction: Transaction,
+  ): Promise<LegalEntityMasterModel> {
+    await this.subscriptions.assertWithinLimit(auth.businessId, 'legal_entities', 1, transaction);
+
+    return this.entityModel.create(
+      {
+        ...dto,
+        business_id: auth.businessId,
+        legal_entity_master_code: await nextBusinessCode(
+          this.sequelize, transaction, 'mastercreations.legal_entity_master', 'legal_entity_master_code', auth.businessId,
+        ),
+        created_by: auth.actorId,
+      },
+      { transaction },
+    );
   }
 
   async update(auth: BusinessAuthUser, id: string, dto: UpdateLegalEntityMasterDto): Promise<LegalEntityMasterModel> {

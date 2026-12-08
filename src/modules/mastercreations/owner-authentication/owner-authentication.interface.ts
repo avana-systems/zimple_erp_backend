@@ -20,6 +20,7 @@ export interface MfaChallengeResult {
 export interface SignupResult {
   owner_id: string;
   email: string | null;
+  username: string | null;
   verification: { channel: 'email'; expires_in_min: number };
 }
 

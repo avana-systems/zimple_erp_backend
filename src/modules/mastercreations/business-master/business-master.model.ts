@@ -1,6 +1,12 @@
 import { Column, DataType, Default, Table } from 'sequelize-typescript';
 import { BaseModel } from '../../../common/models/base.model';
-import { BusinessStatus, IBusinessMaster, IBusinessMasterCreation } from './business-master.interface';
+import {
+  BusinessStatus,
+  IBusinessMaster,
+  IBusinessMasterCreation,
+  IndustryCategory,
+  PosCounterRange,
+} from './business-master.interface';
 
 /**
  * mastercreations.business_master — one business owned by an owner (client BusinessMaster).
@@ -49,6 +55,12 @@ export class BusinessMasterModel extends BaseModel<IBusinessMaster, IBusinessMas
   @Default('India')
   @Column({ type: DataType.TEXT, allowNull: false })
   declare country: string;
+
+  @Column(DataType.TEXT)
+  declare industry_category: IndustryCategory | null;
+
+  @Column(DataType.TEXT)
+  declare pos_counter_range: PosCounterRange | null;
 
   @Column(DataType.DATE)
   declare setup_completed_at: Date | null;

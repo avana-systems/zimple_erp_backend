@@ -48,30 +48,33 @@ export class LocationMasterService implements OnModuleInit {
   }
 
   create(auth: BusinessAuthUser, dto: CreateLocationMasterDto): Promise<LocationMasterModel> {
-    return this.sequelize.transaction(async (transaction) => {
-      await this.subscriptions.assertWithinLimit(auth.businessId, 'locations', 1, transaction);
+    return this.sequelize.transaction((transaction) => this.createInTransaction(auth, dto, transaction));
+  }
 
-      const type = await this.types.get(auth.businessId, dto.location_type_id, transaction);
-      const entity = await this.entities.get(auth.businessId, dto.legal_entity_master_id, transaction);
+  /** Same as create, inside the caller's transaction (used by Business Registration). */
+  async createInTransaction(auth: BusinessAuthUser, dto: CreateLocationMasterDto, transaction: Transaction): Promise<LocationMasterModel> {
+    await this.subscriptions.assertWithinLimit(auth.businessId, 'locations', 1, transaction);
 
-      if (!type.is_active) throw this.inactive('Location type');
-      if (!entity.is_active) throw this.inactive('Legal entity');
+    const type = await this.types.get(auth.businessId, dto.location_type_id, transaction);
+    const entity = await this.entities.get(auth.businessId, dto.legal_entity_master_id, transaction);
 
-      const stateCode = await this.resolveState(auth.businessId, entity.id, dto.gst_registration_id, dto.state_code, transaction);
+    if (!type.is_active) throw this.inactive('Location type');
+    if (!entity.is_active) throw this.inactive('Legal entity');
 
-      return this.locationModel.create(
-        {
-          ...dto,
-          state_code: stateCode,
-          business_id: auth.businessId,
-          location_master_code: await nextBusinessCode(
-            this.sequelize, transaction, 'mastercreations.location_master', 'location_master_code', auth.businessId,
-          ),
-          created_by: auth.actorId,
-        },
-        { transaction },
-      );
-    });
+    const stateCode = await this.resolveState(auth.businessId, entity.id, dto.gst_registration_id, dto.state_code, transaction);
+
+    return this.locationModel.create(
+      {
+        ...dto,
+        state_code: stateCode,
+        business_id: auth.businessId,
+        location_master_code: await nextBusinessCode(
+          this.sequelize, transaction, 'mastercreations.location_master', 'location_master_code', auth.businessId,
+        ),
+        created_by: auth.actorId,
+      },
+      { transaction },
+    );
   }
 
   async update(auth: BusinessAuthUser, id: string, dto: UpdateLocationMasterDto): Promise<LocationMasterModel> {

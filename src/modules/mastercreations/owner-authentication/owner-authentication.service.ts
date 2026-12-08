@@ -52,47 +52,71 @@ export class OwnerAuthenticationService {
     this.auth = config.getOrThrow<AuthConfig>('auth');
   }
 
-  /** Owner sign-up: creates an unverified login and emails a verification OTP. */
+  /**
+   * Owner Registration: creates an unverified login and emails a verification OTP.
+   * Retrying with the same email while still unverified overwrites the earlier details.
+   */
   async signup(dto: SignupDto): Promise<SignupResult> {
-    const mobile = dto.mobile ? toE164(dto.mobile) : null;
+    const mobile = toE164(dto.mobile);
 
-    if (dto.mobile && !mobile) throw new BadRequestException({ message: 'Invalid mobile number', details: { code: 'MOBILE_INVALID' } });
+    if (!mobile) throw new BadRequestException({ message: 'Invalid mobile number', details: { code: 'MOBILE_INVALID', field: 'mobile' } });
 
-    if (mobile) {
-      const byMobile = await this.owners.findByMobile(mobile);
+    const isWhatsAppSame = dto.is_whatsapp_same !== false;
+    let whatsapp = mobile;
 
-      if (byMobile && byMobile.email !== dto.email) {
-        throw new ConflictException({ message: 'This mobile number is already registered', details: { code: 'MOBILE_TAKEN' } });
+    if (!isWhatsAppSame) {
+      const e164 = toE164(dto.whatsapp_number ?? '');
+
+      if (!e164) {
+        throw new BadRequestException({ message: 'Invalid WhatsApp number', details: { code: 'WHATSAPP_INVALID', field: 'whatsapp_number' } });
       }
+
+      whatsapp = e164;
     }
 
-    const passwordHash = await this.owners.hashPassword(dto.password);
-    let owner = await this.owners.findByEmail(dto.email);
+    const [byEmail, byMobile, byUsername] = await Promise.all([
+      this.owners.findByEmail(dto.email),
+      this.owners.findByMobile(mobile),
+      this.owners.findByUsername(dto.username),
+    ]);
 
-    if (owner && owner.status !== OwnerStatus.PendingVerification) {
-      throw new ConflictException({ message: 'An account with this email already exists', details: { code: 'EMAIL_TAKEN' } });
+    if (byEmail && byEmail.status !== OwnerStatus.PendingVerification) {
+      throw new ConflictException({ message: 'An account with this email already exists', details: { code: 'EMAIL_TAKEN', field: 'email' } });
     }
 
-    if (owner) {
-      // Unverified sign-up retried: take the latest details and send a fresh code.
-      await owner.update({ first_name: dto.first_name, last_name: dto.last_name ?? null, mobile, password_hash: passwordHash, password_changed_at: new Date() });
-    } else {
-      owner = await this.owners.create({
-        first_name: dto.first_name,
-        last_name: dto.last_name ?? null,
-        email: dto.email,
-        mobile,
-        password_hash: passwordHash,
-        password_changed_at: new Date(),
-        status: OwnerStatus.PendingVerification,
-      });
+    // Mobile and username may only be reused by the same (unverified) sign-up being retried.
+    if (byMobile && byMobile.id !== byEmail?.id) {
+      throw new ConflictException({ message: 'This mobile number is already registered', details: { code: 'MOBILE_TAKEN', field: 'mobile' } });
     }
+
+    if (byUsername && byUsername.id !== byEmail?.id) {
+      throw new ConflictException({ message: 'This username is already taken', details: { code: 'USERNAME_TAKEN', field: 'username' } });
+    }
+
+    const [firstName, ...rest] = dto.name.split(' ');
+    const details = {
+      first_name: firstName,
+      last_name: rest.length ? rest.join(' ') : null,
+      username: dto.username,
+      mobile,
+      whatsapp,
+      is_whatsapp_same: isWhatsAppSame,
+      country: dto.country ?? 'India',
+      password_hash: await this.owners.hashPassword(dto.password),
+      password_changed_at: new Date(),
+      terms_accepted_at: new Date(),
+    };
+
+    const owner = byEmail
+      ? await byEmail.update(details)
+      : await this.owners.create({ ...details, email: dto.email, status: OwnerStatus.PendingVerification });
 
     await this.otp.issue({ purpose: OtpPurpose.EmailVerification, channel: 'email', target: dto.email, ownerId: owner.id });
 
     return {
       owner_id: owner.id,
       email: owner.email,
+      username: owner.username,
       verification: { channel: 'email' as const, expires_in_min: this.auth.otpTtlMin },
     };
   }

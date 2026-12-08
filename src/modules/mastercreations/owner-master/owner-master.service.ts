@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/sequelize';
 import * as bcrypt from 'bcryptjs';
@@ -6,6 +6,7 @@ import { QueryTypes, Transaction } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { OwnerAuthUser } from '../../../common/auth/auth-user.interface';
 import { isEmail, toE164 } from '../../../common/utils/phone.util';
+import { isUsername } from '../../../common/utils/username.util';
 import { AuthConfig } from '../../../config/auth.config';
 import { OwnerSessionService } from '../owner-session/owner-session.service';
 import { NotificationService } from '../../notification/notification.service';
@@ -54,13 +55,19 @@ export class OwnerMasterService {
     return this.ownerModel.findOne({ where: { mobile: mobileE164 } });
   }
 
-  /** Login identifier may be an email or a mobile number. */
+  findByUsername(username: string): Promise<OwnerMasterModel | null> {
+    return this.ownerModel.findOne({ where: { username: username.trim().toLowerCase() } });
+  }
+
+  /** Login identifier may be an email, a mobile number or a username (usernames always start with a letter). */
   async findByIdentifier(identifier: string): Promise<OwnerMasterModel | null> {
     if (isEmail(identifier)) return this.findByEmail(identifier);
 
     const mobile = toE164(identifier);
 
-    return mobile ? this.findByMobile(mobile) : null;
+    if (mobile) return this.findByMobile(mobile);
+
+    return isUsername(identifier) ? this.findByUsername(identifier) : null;
   }
 
   create(data: IOwnerMasterCreation, transaction?: Transaction): Promise<OwnerMasterModel> {
@@ -138,16 +145,40 @@ export class OwnerMasterService {
   async updateProfile(auth: OwnerAuthUser, dto: UpdateOwnerProfileDto): Promise<OwnerMasterModel> {
     const owner = await this.getById(auth.ownerId);
 
-    if (dto.whatsapp !== undefined && dto.whatsapp !== '' && !toE164(dto.whatsapp)) {
-      throw new BadRequestException({ message: 'Invalid WhatsApp number', details: { code: 'WHATSAPP_INVALID' } });
+    if (dto.username && dto.username !== owner.username) {
+      const taken = await this.findByUsername(dto.username);
+
+      if (taken && taken.id !== owner.id) {
+        throw new ConflictException({ message: 'This username is already taken', details: { code: 'USERNAME_TAKEN' } });
+      }
     }
 
-    await owner.update({
-      ...dto,
-      ...(dto.whatsapp !== undefined && { whatsapp: dto.whatsapp ? toE164(dto.whatsapp) : null }),
-    });
+    const { is_whatsapp_same: isWhatsAppSame, whatsapp_number: whatsappNumber, ...profile } = dto;
+
+    await owner.update({ ...profile, ...this.resolveWhatsApp(owner, isWhatsAppSame, whatsappNumber) });
 
     return owner;
+  }
+
+  /**
+   * WhatsApp fields of a profile update. is_whatsapp_same=true copies the mobile number; a whatsapp_number
+   * on its own switches the box off (or on, if it is the mobile number). Neither given: nothing changes.
+   */
+  private resolveWhatsApp(
+    owner: OwnerMasterModel,
+    isWhatsAppSame: boolean | undefined,
+    whatsappNumber: string | undefined,
+  ): Partial<Pick<OwnerMasterModel, 'whatsapp' | 'is_whatsapp_same'>> {
+    if (isWhatsAppSame === true) return { is_whatsapp_same: true, whatsapp: owner.mobile };
+    if (whatsappNumber === undefined) return {};
+
+    const e164 = toE164(whatsappNumber);
+
+    if (!e164) {
+      throw new BadRequestException({ message: 'Invalid WhatsApp number', details: { code: 'WHATSAPP_INVALID', field: 'whatsapp_number' } });
+    }
+
+    return { whatsapp: e164, is_whatsapp_same: e164 === owner.mobile };
   }
 
   async changePassword(auth: OwnerAuthUser, dto: ChangePasswordDto) {
