@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AccountsModule } from './accounts/accounts.module';
 import { CustomermgmtModule } from './customermgmt/customermgmt.module';
+import { DashboardModule } from './dashboard/dashboard.module';
 import { ExternalLookupModule } from './external-lookup/external-lookup.module';
 import { InventorymgmtModule } from './inventorymgmt/inventorymgmt.module';
 import { LookupModule } from './lookup/lookup.module';
@@ -27,6 +28,7 @@ import { SalesmgmtModule } from './salesmgmt/salesmgmt.module';
     PurchasemgmtModule,
     SalesmgmtModule,
     LookupModule,
+    DashboardModule,
   ],
   exports: [MastercreationsModule],
 })
