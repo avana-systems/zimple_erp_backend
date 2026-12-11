@@ -7,6 +7,7 @@ import { ItemBrandModule } from './item-brand/item-brand.module';
 import { ItemBulkModule } from './item-bulk/item-bulk.module';
 import { ItemCategoryModule } from './item-category/item-category.module';
 import { ItemClubModule } from './item-club/item-club.module';
+import { ItemDraftModule } from './item-draft/item-draft.module';
 import { ItemGroupModule } from './item-group/item-group.module';
 import { ItemHsnModule } from './item-hsn/item-hsn.module';
 import { ItemIngredientsMasterModule } from './item-ingredients-master/item-ingredients-master.module';
@@ -46,6 +47,7 @@ import { InventoryDefaultsSeeder } from './inventory-defaults.seeder';
     ItemBulkModule,
     ItemCategoryModule,
     ItemClubModule,
+    ItemDraftModule,
     ItemGroupModule,
     ItemHsnModule,
     ItemIngredientsMasterModule,

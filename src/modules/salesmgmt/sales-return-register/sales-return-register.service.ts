@@ -10,6 +10,7 @@ import { todayIst } from '../../../common/utils/document-status.util';
 import { D, Decimal, money, qty } from '../../../common/utils/money.util';
 import { SqlWhere, sqlPage } from '../../../common/utils/sql-page.util';
 import { PostingContextService } from '../../inventorymgmt/stock-register/posting-context.service';
+import { CustomerLoyaltyService } from '../../customermgmt/customer-loyalty/customer-loyalty.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
 import { StockMovementInput, StockWarning } from '../../inventorymgmt/stock-register/stock-register.interface';
 import { CreditNoteService } from '../credit-note/credit-note.service';
@@ -52,6 +53,7 @@ export class SalesReturnRegisterService {
     private readonly context: PostingContextService,
     private readonly posting: StockPostingService,
     private readonly creditNotes: CreditNoteService,
+    private readonly loyalty: CustomerLoyaltyService,
     private readonly sequelize: Sequelize,
   ) {}
 
@@ -144,6 +146,8 @@ export class SalesReturnRegisterService {
         transaction,
       );
 
+      await this.loyalty.restoreForReturnCancel(auth, id, transaction);
+
       await this.sequelize.query(
         `UPDATE inventorymgmt.stock_quarantine SET status = 'closed', updated_at = now() WHERE business_id = $1 AND source_doc_type = 'sales_return' AND source_doc_id = $2`,
         { bind: [auth.businessId, id], transaction },
@@ -234,7 +238,15 @@ export class SalesReturnRegisterService {
     const customer: CustomerRow | null = customerId ? await this.sales.customer(auth.businessId, customerId, transaction) : null;
     const interState = bill ? bill.is_inter_state : this.sales.interState(location, customer);
     const inclusive = bill ? bill.price_includes_tax : settings.price_includes_tax;
-    const built: { row: Record<string, unknown>; tax: SalesTaxResult; restock: boolean; serials: string[]; tracked: boolean }[] = [];
+    const built: {
+      row: Record<string, unknown>;
+      tax: SalesTaxResult;
+      restock: boolean;
+      serials: string[];
+      tracked: boolean;
+      /** Bundle line: components go back instead (sold line + its quantity, when returned against a bill line). */
+      bundle: { soldLineId: string | null; soldQty: string | null } | null;
+    }[] = [];
 
     for (const [i, line] of dto.lines.entries()) {
       const n = i + 1;
@@ -304,8 +316,8 @@ export class SalesReturnRegisterService {
         inclusive,
         interState,
       });
-      const [tracked] = await this.sequelize.query<{ is_stock_tracked: boolean }>(
-        `SELECT it.is_stock_tracked FROM inventorymgmt.item_master im JOIN inventorymgmt.item_type it ON it.business_id = im.business_id AND it.id = im.item_type_id
+      const [tracked] = await this.sequelize.query<{ is_stock_tracked: boolean; item_structure: string }>(
+        `SELECT it.is_stock_tracked, im.item_structure FROM inventorymgmt.item_master im JOIN inventorymgmt.item_type it ON it.business_id = im.business_id AND it.id = im.item_type_id
           WHERE im.business_id = $1 AND im.id = $2`,
         { bind: [auth.businessId, base.item_master_id], type: QueryTypes.SELECT, transaction },
       );
@@ -339,7 +351,11 @@ export class SalesReturnRegisterService {
         tax,
         restock: line.restock ?? type.restock_default,
         serials: line.serial_numbers ?? [],
-        tracked: !!tracked?.is_stock_tracked,
+        tracked: !!tracked?.is_stock_tracked && tracked.item_structure !== 'bundle',
+        bundle:
+          tracked?.item_structure === 'bundle'
+            ? { soldLineId: line.sales_register_details_id ?? null, soldQty: line.sales_register_details_id ? billLines.get(line.sales_register_details_id)!.item_qty : null }
+            : null,
       });
     }
 
@@ -418,7 +434,7 @@ export class SalesReturnRegisterService {
         } else {
           const [original] = await this.sequelize.query<{ id: string; mop_account_id: string | null }>(
             `SELECT p.id, p.mop_account_id FROM salesmgmt.sales_register_mop m JOIN accounts.mode_of_payment p ON p.business_id = m.business_id AND p.id = m.mode_of_payment_id
-              WHERE m.business_id = $1 AND m.sales_register_id = $2 AND p.mop_type NOT IN ('credit', 'credit_note') ORDER BY m.mop_id_amount DESC LIMIT 1`,
+              WHERE m.business_id = $1 AND m.sales_register_id = $2 AND p.mop_type NOT IN ('credit', 'credit_note', 'loyalty_points') ORDER BY m.mop_id_amount DESC LIMIT 1`,
             { bind: [auth.businessId, bill!.id], type: QueryTypes.SELECT, transaction },
           );
 
@@ -442,6 +458,11 @@ export class SalesReturnRegisterService {
       }
     }
 
+    // Take back the loyalty points the returned value earned.
+    if (bill) {
+      await this.loyalty.reverseForReturn(auth, { salesRegisterId: bill.id, salesReturnRegisterId: ret.id, returnAmount: total }, transaction);
+    }
+
     if (bill && clearCredit.gt(0)) {
       await this.sequelize.query(
         `UPDATE salesmgmt.sales_register SET balance_due = balance_due - $3,
@@ -463,6 +484,26 @@ export class SalesReturnRegisterService {
       movements.push({ ...base, qty: line.item_qty!, movement_type: 'sales_return', serial_numbers: built[i].serials });
       if (!built[i].restock) quarantine.push({ ...base, qty: D(line.item_qty!).neg().toString(), movement_type: 'quarantine_out', serial_numbers: built[i].serials });
     });
+
+    // Returned bundles: their components go back into the lots the sale took them from.
+    for (const [i, line] of lineModels.entries()) {
+      const bundle = built[i].bundle;
+
+      if (!bundle) continue;
+
+      const back = await this.posting.explodeBundleReturn(
+        auth.businessId,
+        location.id,
+        line.item_master_id,
+        line.item_qty!,
+        bill && bundle.soldLineId && bundle.soldQty ? { docType: 'sales_register', docId: bill.id, lineId: bundle.soldLineId, soldQty: bundle.soldQty } : null,
+        line.id,
+        transaction,
+      );
+
+      movements.push(...back);
+      if (!built[i].restock) quarantine.push(...back.map((m) => ({ ...m, qty: D(m.qty).neg().toString(), movement_type: 'quarantine_out' as const })));
+    }
 
     const ctx = { businessId: auth.businessId, actorId: auth.actorId, movementDate: date, sourceDocType: 'sales_return' as const, sourceDocId: ret.id };
     const posted = await this.posting.post(ctx, [...movements, ...quarantine], transaction);

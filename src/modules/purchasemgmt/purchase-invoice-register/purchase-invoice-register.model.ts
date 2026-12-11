@@ -1,6 +1,6 @@
 import { Column, DataType, Table } from 'sequelize-typescript';
 import { PurchaseHeaderBaseModel, PurchaseLotLineBaseModel } from '../purchase-document/purchase-document.model';
-import { IPurchaseInvoiceRegister, IPurchaseInvoiceRegisterDetails } from './purchase-invoice-register.interface';
+import { IPurchaseInvoiceRegister, IPurchaseInvoiceRegisterDetails, ItcStatus, PurchasePaymentMode } from './purchase-invoice-register.interface';
 
 /** purchasemgmt.purchase_invoice_register (client PurchaseInvoiceRegister). Shared columns come from PurchaseHeaderBaseModel. */
 @Table({ schema: 'purchasemgmt', tableName: 'purchase_invoice_register', version: true })
@@ -22,6 +22,53 @@ export class PurchaseInvoiceRegisterModel extends PurchaseHeaderBaseModel<IPurch
 
   @Column(DataType.DATEONLY)
   declare due_date: string | null;
+
+  /** Our own bill number ("BILL NO: PINV/24-25/0894"); purchase_invoice_no is the supplier's. */
+  @Column(DataType.STRING(30))
+  declare purchase_entry_no: string | null;
+
+  @Column({ type: DataType.TEXT, allowNull: false, defaultValue: 'credit' })
+  declare payment_mode: PurchasePaymentMode;
+
+  @Column(DataType.UUID)
+  declare mode_of_payment_id: string | null;
+
+  @Column(DataType.STRING(50))
+  declare payment_reference_no: string | null;
+
+  @Column(DataType.DATEONLY)
+  declare cheque_date: string | null;
+
+  /** Payment recorded when a bank / cheque bill was posted. */
+  @Column(DataType.UUID)
+  declare supplier_payment_id: string | null;
+
+  @Column(DataType.STRING(12))
+  declare eway_bill_no: string | null;
+
+  @Column(DataType.DATEONLY)
+  declare eway_bill_date: string | null;
+
+  @Column(DataType.STRING(64))
+  declare supplier_irn: string | null;
+
+  @Column(DataType.STRING(20))
+  declare supplier_ack_no: string | null;
+
+  @Column(DataType.STRING(15))
+  declare vehicle_no: string | null;
+
+  @Column(DataType.STRING(100))
+  declare transporter_name: string | null;
+
+  @Column({ type: DataType.TEXT, allowNull: false, defaultValue: 'pending' })
+  declare itc_status: ItcStatus;
+
+  @Column(DataType.DATE)
+  declare itc_checked_at: Date | null;
+
+  @Column(DataType.TEXT)
+  declare itc_remarks: string | null;
 }
 
 /** purchasemgmt.purchase_invoice_register_details (client PurchaseInvoiceRegisterDetails). */

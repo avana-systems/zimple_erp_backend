@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { SequelizeModule } from '@nestjs/sequelize';
+import { CustomerLoyaltyModule } from '../../customermgmt/customer-loyalty/customer-loyalty.module';
 import { StockRegisterModule } from '../../inventorymgmt/stock-register/stock-register.module';
 import { SalesDocumentModule } from '../sales-document/sales-document.module';
 import { SalesRegisterController } from './sales-register.controller';
@@ -10,6 +11,7 @@ import { SalesRegisterService } from './sales-register.service';
   imports: [
     SequelizeModule.forFeature([SalesRegisterModel, SalesRegisterDetailsModel, SalesRegisterMopModel, SalesRegisterStatusControlModel]),
     StockRegisterModule,
+    CustomerLoyaltyModule,
     SalesDocumentModule,
   ],
   controllers: [SalesRegisterController],

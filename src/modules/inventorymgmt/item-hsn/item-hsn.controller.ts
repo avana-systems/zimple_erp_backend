@@ -18,6 +18,13 @@ export class ItemHsnController {
     return this.service.list(user.businessId, query);
   }
 
+  @Get('verify/:code')
+  @RequirePermission('inventorymgmt.item.view')
+  @ApiOperation({ summary: '"Verify" HSN / SAC: format, chapter description, e-invoice digit rules, and the HSN master row (default GST slab) if known' })
+  verify(@CurrentUser() user: BusinessAuthUser, @Param('code') code: string) {
+    return this.service.verify(user.businessId, code);
+  }
+
   @Get(':id')
   @RequirePermission('inventorymgmt.item.view')
   @ApiOperation({ summary: 'One record' })

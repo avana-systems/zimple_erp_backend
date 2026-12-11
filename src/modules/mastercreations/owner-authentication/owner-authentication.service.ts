@@ -184,14 +184,21 @@ export class OwnerAuthenticationService {
     return this.completeLogin(owner, meta, dto.device_label);
   }
 
-  /** Forgot password: sends a reset code by email or SMS depending on the identifier. Always 200. */
+  /** Forgot password: sends a reset code by email, or to a mobile over WhatsApp/SMS, depending on the identifier. Always 200. */
   async forgotPassword(dto: ForgotPasswordDto): Promise<MessageResult> {
     const target = this.resolveTarget(dto.identifier);
     const owner = target ? await this.owners.findByIdentifier(dto.identifier) : null;
 
     if (target && owner && [OwnerStatus.Active, OwnerStatus.PendingVerification].includes(owner.status)) {
       try {
-        await this.otp.issue({ purpose: OtpPurpose.PasswordReset, channel: target.channel, target: target.value, ownerId: owner.id });
+        await this.otp.issue({
+          purpose: OtpPurpose.PasswordReset,
+          channel: target.channel,
+          target: target.value,
+          ownerId: owner.id,
+          whatsappTo: owner.is_whatsapp_same ? null : owner.whatsapp,
+          via: dto.via,
+        });
       } catch (err) {
         // Swallow the cooldown so the response is identical whether or not the account exists.
         if (!(err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS)) throw err;

@@ -13,6 +13,7 @@ import { BusinessAuthUser, OwnerAuthUser } from '../../../common/auth/auth-user.
 import { BusinessSeedRegistry } from '../../../common/business-seed/business-seed.registry';
 import { parseGstin } from '../../../common/utils/gst.util';
 import { toE164 } from '../../../common/utils/phone.util';
+import { ExternalLookupService } from '../../external-lookup/external-lookup.service';
 import { FinancialYearService } from '../../accounts/financial-year/financial-year.service';
 import { CentralDataPlanService } from '../../main/central-data-plan/central-data-plan.service';
 import { CentralDataStateService } from '../../main/central-data-state/central-data-state.service';
@@ -60,6 +61,7 @@ export class BusinessMasterService {
     private readonly financialYears: FinancialYearService,
     private readonly employees: EmployeeMasterService,
     private readonly seeds: BusinessSeedRegistry,
+    private readonly externalLookups: ExternalLookupService,
     private readonly sequelize: Sequelize,
   ) {}
 
@@ -206,9 +208,17 @@ export class BusinessMasterService {
 
     if (!gst) throw new BadRequestException({ message: 'Invalid GSTIN', details: { code: 'GSTIN_INVALID', field: 'gstin' } });
 
-    const state = await this.states.findByCode(gst.stateCode);
+    const [state, portal] = await Promise.all([this.states.findByCode(gst.stateCode), this.externalLookups.taxpayer(gst.gstin)]);
 
-    return { gstin: gst.gstin, valid: true, state_code: gst.stateCode, state_name: state?.state_name ?? null, pan: gst.pan, portal_details: null };
+    return {
+      gstin: gst.gstin,
+      valid: true,
+      state_code: gst.stateCode,
+      state_name: state?.state_name ?? null,
+      pan: gst.pan,
+      portal_configured: portal.configured,
+      portal_details: portal.details,
+    };
   }
 
   /** Dropdown values for the Business Details screen. */

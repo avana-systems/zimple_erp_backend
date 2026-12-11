@@ -15,10 +15,18 @@ import {
 } from './stock-register.interface';
 
 interface ItemRow {
+  item_name: string;
+  item_structure: string;
   item_master_code: number;
   item_is_expiry_tracked: boolean;
   item_is_batch_tracked: boolean;
   item_is_serial_tracked: boolean;
+  is_stock_tracked: boolean;
+}
+
+export interface BundleComponentRow {
+  component_item_master_id: string;
+  component_qty: string;
   is_stock_tracked: boolean;
 }
 
@@ -219,6 +227,127 @@ export class StockPostingService {
     return picks;
   }
 
+  /** Components of a bundle ("Hybrid Item"), with whether each is stock-tracked; null when the item is not a bundle. */
+  async bundleComponents(businessId: string, itemId: string, transaction?: Transaction): Promise<BundleComponentRow[] | null> {
+    const [item] = await this.sequelize.query<{ item_structure: string }>('SELECT item_structure FROM inventorymgmt.item_master WHERE business_id = $1 AND id = $2', {
+      bind: [businessId, itemId],
+      type: QueryTypes.SELECT,
+      transaction,
+    });
+
+    if (item?.item_structure !== 'bundle') return null;
+
+    return this.sequelize.query<BundleComponentRow>(
+      `SELECT bc.component_item_master_id, bc.component_qty, it.is_stock_tracked
+         FROM inventorymgmt.item_bundle_component bc
+         JOIN inventorymgmt.item_master im ON im.business_id = bc.business_id AND im.id = bc.component_item_master_id
+         JOIN inventorymgmt.item_type it ON it.business_id = im.business_id AND it.id = im.item_type_id
+        WHERE bc.business_id = $1 AND bc.bundle_item_master_id = $2 ORDER BY bc.sort_order`,
+      { bind: [businessId, itemId], type: QueryTypes.SELECT, transaction },
+    );
+  }
+
+  /**
+   * Outward movements for `qty` bundles sold / dispatched: component_qty × qty of every stock-tracked component,
+   * split over its lots FEFO. The rows carry the bundle line as source_line_id, so cancelling the document reverses them.
+   */
+  async explodeBundleOut(
+    businessId: string,
+    locationId: string,
+    bundleItemId: string,
+    quantity: string,
+    movementType: 'sale' | 'delivery_out',
+    sourceLineId: string,
+    transaction: Transaction,
+  ): Promise<StockMovementInput[]> {
+    const components = await this.bundleComponents(businessId, bundleItemId, transaction);
+
+    if (!components?.length) {
+      throw new ConflictException({ message: 'Bundle has no components to take out of stock', details: { code: 'BUNDLE_COMPONENTS_REQUIRED', item_master_id: bundleItemId } });
+    }
+
+    const movements: StockMovementInput[] = [];
+
+    for (const c of components.filter((x) => x.is_stock_tracked)) {
+      const need = q3(D(quantity).times(c.component_qty));
+
+      for (const pick of await this.allocate(businessId, locationId, c.component_item_master_id, need, transaction)) {
+        movements.push({
+          location_master_id: locationId,
+          item_master_id: c.component_item_master_id,
+          item_child_barcode_id: pick.item_child_barcode_id,
+          qty: D(pick.qty).neg().toString(),
+          movement_type: movementType,
+          source_line_id: sourceLineId,
+        });
+      }
+    }
+
+    return movements;
+  }
+
+  /**
+   * Inward movements for returned bundles: the share (returned / sold) of the component quantities the original
+   * line took out goes back into the same lots. Lines whose stock left on another document (e.g. a delivery challan)
+   * fall back to each component's newest lot.
+   */
+  async explodeBundleReturn(
+    businessId: string,
+    locationId: string,
+    bundleItemId: string,
+    returnedQty: string,
+    original: { docType: string; docId: string; lineId: string; soldQty: string } | null,
+    sourceLineId: string,
+    transaction: Transaction,
+  ): Promise<StockMovementInput[]> {
+    const rows = original
+      ? await this.sequelize.query<{ item_master_id: string; item_child_barcode_id: string; qty: string }>(
+          `SELECT l.item_master_id, l.item_child_barcode_id, l.qty FROM inventorymgmt.stock_ledger l
+            WHERE l.business_id = $1 AND l.source_doc_type = $2 AND l.source_doc_id = $3 AND l.source_line_id = $4 AND l.movement_type IN ('sale', 'delivery_out')
+              AND NOT EXISTS (SELECT 1 FROM inventorymgmt.stock_ledger r WHERE r.business_id = l.business_id AND r.reverses_id = l.id)
+            ORDER BY l.posted_at, l.id`,
+          { bind: [businessId, original.docType, original.docId, original.lineId], type: QueryTypes.SELECT, transaction },
+        )
+      : [];
+
+    if (rows.length && original) {
+      const share = D(returnedQty).div(original.soldQty);
+
+      return rows
+        .map((r) => ({
+          location_master_id: locationId,
+          item_master_id: r.item_master_id,
+          item_child_barcode_id: r.item_child_barcode_id,
+          qty: q3(D(r.qty).neg().times(share)),
+          movement_type: 'sales_return' as const,
+          source_line_id: sourceLineId,
+        }))
+        .filter((m) => !D(m.qty).isZero());
+    }
+
+    const components = (await this.bundleComponents(businessId, bundleItemId, transaction)) ?? [];
+    const movements: StockMovementInput[] = [];
+
+    for (const c of components.filter((x) => x.is_stock_tracked)) {
+      const [lot] = await this.sequelize.query<{ id: string }>(
+        'SELECT id FROM inventorymgmt.item_child_barcode WHERE business_id = $1 AND item_master_id = $2 ORDER BY created_at DESC LIMIT 1',
+        { bind: [businessId, c.component_item_master_id], type: QueryTypes.SELECT, transaction },
+      );
+
+      if (!lot) throw new ConflictException({ message: 'A bundle component has never been stocked', details: { code: 'NO_STOCK_LOT', item_master_id: c.component_item_master_id } });
+      movements.push({
+        location_master_id: locationId,
+        item_master_id: c.component_item_master_id,
+        item_child_barcode_id: lot.id,
+        qty: q3(D(returnedQty).times(c.component_qty)),
+        movement_type: 'sales_return',
+        source_line_id: sourceLineId,
+      });
+    }
+
+    return movements;
+  }
+
   /** Current on-hand quantity of a lot at a location (0 when never stocked). */
   async onHand(businessId: string, locationId: string, lotId: string, transaction?: Transaction): Promise<string> {
     const [row] = await this.sequelize.query<{ item_qty: string }>(
@@ -304,7 +433,7 @@ export class StockPostingService {
   /** Item row, locked so lot numbering for the item is serial. */
   private async item(businessId: string, itemId: string, transaction: Transaction): Promise<ItemRow> {
     const [row] = await this.sequelize.query<ItemRow>(
-      `SELECT im.item_master_code, im.item_is_expiry_tracked, im.item_is_batch_tracked, im.item_is_serial_tracked, it.is_stock_tracked
+      `SELECT im.item_name, im.item_structure, im.item_master_code, im.item_is_expiry_tracked, im.item_is_batch_tracked, im.item_is_serial_tracked, it.is_stock_tracked
          FROM inventorymgmt.item_master im
          JOIN inventorymgmt.item_type it ON it.business_id = im.business_id AND it.id = im.item_type_id
         WHERE im.business_id = $1 AND im.id = $2
@@ -313,6 +442,13 @@ export class StockPostingService {
     );
 
     if (!row) throw new BadRequestException({ message: 'Item not found', details: { code: 'ITEM_NOT_FOUND', item_master_id: itemId } });
+    // A bundle never holds stock: purchases, opening stock, transfers etc. must move its components.
+    if (row.item_structure === 'bundle') {
+      throw new BadRequestException({
+        message: `${row.item_name} is a hybrid (bundle) item and holds no stock of its own; move its components instead`,
+        details: { code: 'BUNDLE_NOT_STOCKED', item_master_id: itemId },
+      });
+    }
 
     return row;
   }

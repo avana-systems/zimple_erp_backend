@@ -93,7 +93,7 @@ export class OwnerAuthenticationController {
   @Throttle(STRICT)
   @Post('forgot-password')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Send a password reset code by email or SMS' })
+  @ApiOperation({ summary: 'Send a password reset code by email, or to a mobile over WhatsApp / SMS' })
   forgotPassword(@Body() dto: ForgotPasswordDto) {
     return this.auth.forgotPassword(dto);
   }

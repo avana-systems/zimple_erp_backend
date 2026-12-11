@@ -90,75 +90,122 @@ export class SupplierPaymentService {
   }
 
   async create(auth: BusinessAuthUser, dto: CreateSupplierPaymentDto) {
-    const id = await this.sequelize.transaction(async (t) => {
-      const supplier = await this.accounts.getSupplier(auth.businessId, dto.account_master_id, t);
-      const location = await this.context.location(auth.businessId, dto.location_master_id, t);
-      const date = dto.payment_date ?? todayIst();
-      const year = await this.context.yearFor(auth.businessId, location.legal_entity_master_id, date, t);
-      const amount = D(dto.amount);
-
-      if (amount.lte(0)) throw new BadRequestException({ message: 'Amount must be positive', details: { code: 'INVALID_AMOUNT' } });
-
-      const open = await this.outstanding(auth.businessId, supplier.id, t);
-      let allocations = (dto.allocations ?? []).map((a) => ({ id: a.purchase_invoice_register_id, amount: D(a.amount) }));
-
-      if (!allocations.length && dto.auto_allocate) {
-        let left = amount;
-
-        allocations = [];
-        for (const inv of open) {
-          if (left.lte(0)) break;
-
-          const take = Decimal.min(left, inv.outstanding);
-
-          allocations.push({ id: inv.id, amount: take });
-          left = left.minus(take);
-        }
-      }
-
-      const allocated = allocations.reduce((acc, a) => acc.plus(a.amount), D(0));
-
-      if (allocated.gt(amount)) throw new BadRequestException({ message: 'Allocations exceed the payment amount', details: { code: 'OVER_ALLOCATED' } });
-
-      for (const a of allocations) {
-        const inv = open.find((o) => o.id === a.id);
-
-        if (!inv) throw new BadRequestException({ message: 'Invoice is not an open invoice of this supplier', details: { code: 'INVOICE_NOT_OPEN', purchase_invoice_register_id: a.id } });
-        if (a.amount.lte(0) || a.amount.gt(inv.outstanding)) {
-          throw new BadRequestException({ message: `Invoice ${inv.purchase_invoice_no} has ${inv.outstanding} outstanding`, details: { code: 'OVER_ALLOCATED', purchase_invoice_register_id: a.id } });
-        }
-      }
-
-      const code = await nextBusinessCode(this.sequelize, t, 'purchasemgmt.supplier_payment', 'supplier_payment_code', auth.businessId);
-      const payment = await this.payments.create(
-        {
-          business_id: auth.businessId,
-          supplier_payment_code: code,
-          payment_no: await nextDocNo(this.sequelize, t, 'purchasemgmt.supplier_payment', auth.businessId, year.id, 'SP', year.fy_label),
-          payment_date: date,
-          account_master_id: supplier.id,
-          location_master_id: location.id,
-          financial_year_id: year.id,
-          financial_year: year.fy_label,
-          amount: money(amount),
-          mode_of_payment_id: dto.mode_of_payment_id ?? null,
-          reference_no: dto.reference_no ?? null,
-          remarks: dto.remarks ?? null,
-          status: 'posted',
-          created_by: auth.actorId,
-        },
-        { transaction: t },
-      );
-
-      await this.allocations.bulkCreate(
-        allocations.map((a) => ({ business_id: auth.businessId, supplier_payment_id: payment.id, purchase_invoice_register_id: a.id, amount: money(a.amount) })),
-        { transaction: t },
-      );
-
-      return payment.id;
-    });
+    const id = await this.sequelize.transaction((t) => this.createInTransaction(auth, dto, t));
 
     return this.getDetail(auth.businessId, id);
+  }
+
+  /** Records a posted payment inside the caller's transaction (also used when a bank / cheque purchase bill is posted). Returns its id. */
+  async createInTransaction(auth: BusinessAuthUser, dto: CreateSupplierPaymentDto, t: Transaction): Promise<string> {
+    const supplier = await this.accounts.getSupplier(auth.businessId, dto.account_master_id, t);
+    const location = await this.context.location(auth.businessId, dto.location_master_id, t);
+    const date = dto.payment_date ?? todayIst();
+    const year = await this.context.yearFor(auth.businessId, location.legal_entity_master_id, date, t);
+    const amount = D(dto.amount);
+
+    if (amount.lte(0)) throw new BadRequestException({ message: 'Amount must be positive', details: { code: 'INVALID_AMOUNT' } });
+
+    const open = await this.outstanding(auth.businessId, supplier.id, t);
+    let allocations = (dto.allocations ?? []).map((a) => ({ id: a.purchase_invoice_register_id, amount: D(a.amount) }));
+
+    if (!allocations.length && dto.auto_allocate) {
+      let left = amount;
+
+      allocations = [];
+      for (const inv of open) {
+        if (left.lte(0)) break;
+
+        const take = Decimal.min(left, inv.outstanding);
+
+        allocations.push({ id: inv.id, amount: take });
+        left = left.minus(take);
+      }
+    }
+
+    const allocated = allocations.reduce((acc, a) => acc.plus(a.amount), D(0));
+
+    if (allocated.gt(amount)) throw new BadRequestException({ message: 'Allocations exceed the payment amount', details: { code: 'OVER_ALLOCATED' } });
+
+    for (const a of allocations) {
+      const inv = open.find((o) => o.id === a.id);
+
+      if (!inv) throw new BadRequestException({ message: 'Invoice is not an open invoice of this supplier', details: { code: 'INVOICE_NOT_OPEN', purchase_invoice_register_id: a.id } });
+      if (a.amount.lte(0) || a.amount.gt(inv.outstanding)) {
+        throw new BadRequestException({ message: `Invoice ${inv.purchase_invoice_no} has ${inv.outstanding} outstanding`, details: { code: 'OVER_ALLOCATED', purchase_invoice_register_id: a.id } });
+      }
+    }
+
+    const code = await nextBusinessCode(this.sequelize, t, 'purchasemgmt.supplier_payment', 'supplier_payment_code', auth.businessId);
+    const payment = await this.payments.create(
+      {
+        business_id: auth.businessId,
+        supplier_payment_code: code,
+        payment_no: await nextDocNo(this.sequelize, t, 'purchasemgmt.supplier_payment', auth.businessId, year.id, 'SP', year.fy_label),
+        payment_date: date,
+        account_master_id: supplier.id,
+        location_master_id: location.id,
+        financial_year_id: year.id,
+        financial_year: year.fy_label,
+        amount: money(amount),
+        mode_of_payment_id: dto.mode_of_payment_id ?? null,
+        reference_no: dto.reference_no ?? null,
+        remarks: dto.remarks ?? null,
+        status: 'posted',
+        created_by: auth.actorId,
+      },
+      { transaction: t },
+    );
+
+    await this.allocations.bulkCreate(
+      allocations.map((a) => ({ business_id: auth.businessId, supplier_payment_id: payment.id, purchase_invoice_register_id: a.id, amount: money(a.amount) })),
+      { transaction: t },
+    );
+
+    return payment.id;
+  }
+
+  /** A supplier's posted payments that still have an unallocated part (advances / on-account), oldest first. */
+  async advances(businessId: string, supplierId: string, transaction?: Transaction) {
+    const rows = await this.sequelize.query<{ id: string; payment_no: string; payment_date: string; amount: string; allocated: string }>(
+      `SELECT p.id, p.payment_no, p.payment_date, p.amount,
+              COALESCE((SELECT sum(al.amount) FROM purchasemgmt.supplier_payment_allocation al
+                         WHERE al.business_id = p.business_id AND al.supplier_payment_id = p.id), 0) AS allocated
+         FROM purchasemgmt.supplier_payment p
+        WHERE p.business_id = $1 AND p.account_master_id = $2 AND p.status = 'posted'
+        ORDER BY p.payment_date, p.supplier_payment_code`,
+      { bind: [businessId, supplierId], type: QueryTypes.SELECT, transaction },
+    );
+
+    return rows
+      .map((r) => ({ ...r, allocated: money(r.allocated), available: money(D(r.amount).minus(r.allocated)) }))
+      .filter((r) => D(r.available).gt(0));
+  }
+
+  /**
+   * "Advance Adj." on a purchase bill: settles up to `limit` of the invoice from the supplier's unallocated payments,
+   * oldest first. Returns the amount adjusted.
+   */
+  async adjustAdvances(businessId: string, supplierId: string, invoiceId: string, limit: string, t: Transaction): Promise<string> {
+    let left = D(limit);
+    const rows: { business_id: string; supplier_payment_id: string; purchase_invoice_register_id: string; amount: string }[] = [];
+
+    for (const advance of await this.advances(businessId, supplierId, t)) {
+      if (left.lte(0)) break;
+
+      const take = Decimal.min(left, advance.available);
+
+      rows.push({ business_id: businessId, supplier_payment_id: advance.id, purchase_invoice_register_id: invoiceId, amount: money(take) });
+      left = left.minus(take);
+    }
+
+    if (rows.length) await this.allocations.bulkCreate(rows, { transaction: t });
+
+    return money(D(limit).minus(left));
+  }
+
+  /** Cancelling a bill: its allocations are released, so what was paid against it stays with the supplier as an advance. */
+  async releaseInvoice(businessId: string, invoiceId: string, t: Transaction): Promise<number> {
+    return this.allocations.destroy({ where: { business_id: businessId, purchase_invoice_register_id: invoiceId }, transaction: t });
   }
 
   async cancel(auth: BusinessAuthUser, id: string, dto: CancelDocumentDto) {

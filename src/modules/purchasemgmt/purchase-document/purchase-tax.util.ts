@@ -116,3 +116,81 @@ export function computeTotals(lines: TaxLineResult[], charges: HeaderCharges): D
     net_amount: money(beforeRound.plus(roundOff)),
   };
 }
+
+/** One GST rate's share of a bill ("TAX SLABS: 0% (Nil) ₹36,700 · 5% ₹23,107.50 · 18% ₹35,548.80"). */
+export interface TaxSlab {
+  gst_rate: string;
+  taxable_value: string;
+  cgst_amount: string;
+  sgst_amount: string;
+  igst_amount: string;
+  cess_amount: string;
+  line_count: number;
+}
+
+/** "Settlement & Terms" figures of a bill that are not stored on the header. */
+export interface PurchaseSettlementSummary {
+  line_count: number;
+  /** Paid quantity ("Total Billed Units"). */
+  total_billed_qty: string;
+  /** Scheme quantity, not charged ("Free Promotional Qty"). */
+  total_free_qty: string;
+  /** Billed + free ("760 Units"). */
+  total_units: string;
+  /** Σ line discounts. Header-level trade discount / scheme is other_discounts. */
+  line_discount_total: string;
+  /** Line discounts + header trade discount ("Trade Discount / Scheme"). */
+  total_discount: string;
+  tax_slabs: TaxSlab[];
+}
+
+type SummaryLine = Pick<TaxLineResult, 'discount_amount' | 'taxable_value' | 'cgst_amount' | 'sgst_amount' | 'igst_amount' | 'cess_amount'> & {
+  gst_rate: string;
+  item_child_qty: string;
+  item_child_free_qty?: string | null;
+};
+
+/** Units, discounts and the per-rate tax split of computed or stored lines. */
+export function summariseLines(lines: SummaryLine[], otherDiscounts?: string | null): PurchaseSettlementSummary {
+  const slabs = new Map<string, { taxable: Decimal; cgst: Decimal; sgst: Decimal; igst: Decimal; cess: Decimal; n: number }>();
+  let billed = new Decimal(0);
+  let free = new Decimal(0);
+  let discount = new Decimal(0);
+
+  for (const line of lines) {
+    const key = D(line.gst_rate).toFixed(2);
+    const slab = slabs.get(key) ?? { taxable: new Decimal(0), cgst: new Decimal(0), sgst: new Decimal(0), igst: new Decimal(0), cess: new Decimal(0), n: 0 };
+
+    slab.taxable = slab.taxable.plus(line.taxable_value);
+    slab.cgst = slab.cgst.plus(line.cgst_amount);
+    slab.sgst = slab.sgst.plus(line.sgst_amount);
+    slab.igst = slab.igst.plus(line.igst_amount);
+    slab.cess = slab.cess.plus(line.cess_amount);
+    slab.n += 1;
+    slabs.set(key, slab);
+
+    billed = billed.plus(line.item_child_qty);
+    free = free.plus(D(line.item_child_free_qty));
+    discount = discount.plus(line.discount_amount);
+  }
+
+  return {
+    line_count: lines.length,
+    total_billed_qty: billed.toFixed(3),
+    total_free_qty: free.toFixed(3),
+    total_units: billed.plus(free).toFixed(3),
+    line_discount_total: money(discount),
+    total_discount: money(discount.plus(D(otherDiscounts))),
+    tax_slabs: [...slabs.entries()]
+      .sort(([a], [b]) => D(a).cmp(b))
+      .map(([rate, s]) => ({
+        gst_rate: rate,
+        taxable_value: money(s.taxable),
+        cgst_amount: money(s.cgst),
+        sgst_amount: money(s.sgst),
+        igst_amount: money(s.igst),
+        cess_amount: money(s.cess),
+        line_count: s.n,
+      })),
+  };
+}

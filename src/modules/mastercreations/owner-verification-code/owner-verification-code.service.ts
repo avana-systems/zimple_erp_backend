@@ -1,4 +1,4 @@
-import { BadRequestException, HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/sequelize';
 import { Op } from 'sequelize';
@@ -12,6 +12,7 @@ import { OwnerVerificationCodeModel } from './owner-verification-code.model';
 @Injectable()
 export class OwnerVerificationCodeService {
   private readonly auth: AuthConfig;
+  private readonly logger = new Logger(OwnerVerificationCodeService.name);
 
   constructor(
     @InjectModel(OwnerVerificationCodeModel) private readonly codeModel: typeof OwnerVerificationCodeModel,
@@ -19,13 +20,19 @@ export class OwnerVerificationCodeService {
     config: ConfigService,
   ) {
     this.auth = config.getOrThrow<AuthConfig>('auth');
+
+    if (this.auth.otpMasterCode) {
+      this.logger.warn('OTP_MASTER_CODE is on: the master code is accepted for every OTP. Never enable this in production.');
+    } else if (this.auth.otpMasterCodeBlocked) {
+      this.logger.error('OTP_MASTER_CODE is set but ignored because NODE_ENV=production. Remove it from the production environment.');
+    }
   }
 
   /**
    * Creates and sends a new code. Older unused codes for the same target+purpose are expired,
    * and a resend within OTP_RESEND_COOLDOWN_SEC is rejected with 429 + retry_after_sec.
    */
-  async issue({ purpose, channel, target, ownerId = null }: IssueOtpInput): Promise<void> {
+  async issue({ purpose, channel, target, ownerId = null, whatsappTo, via }: IssueOtpInput): Promise<void> {
     const latest = await this.codeModel.findOne({
       where: { target, purpose },
       order: [['created_at', 'DESC']],
@@ -64,10 +71,14 @@ export class OwnerVerificationCodeService {
       expires_at: new Date(now.getTime() + this.auth.otpTtlMin * 60_000),
     });
 
-    await this.notifications.sendOtp(channel, target, purpose, code, this.auth.otpTtlMin);
+    await this.notifications.sendOtp(channel, target, purpose, code, this.auth.otpTtlMin, { whatsappTo, via });
   }
 
-  /** Consumes the code if valid; otherwise counts the attempt and throws a generic 400. */
+  /**
+   * Consumes the code if valid; otherwise counts the attempt and throws a generic 400.
+   * With OTP_MASTER_CODE on (never in production) the master code also passes, but only for a code that was
+   * actually issued and is still open, so cooldowns, expiry and attempt limits behave as normal.
+   */
   async verify(purpose: OtpPurpose, target: string, code: string): Promise<OwnerVerificationCodeModel> {
     const record = await this.codeModel.findOne({
       where: { target, purpose, consumed_at: null, expires_at: { [Op.gt]: new Date() } },
@@ -78,7 +89,9 @@ export class OwnerVerificationCodeService {
 
     if (!record || record.attempts >= record.max_attempts) throw invalid;
 
-    if (!safeEqual(record.code_hash, this.hash(target, purpose, code))) {
+    const master = this.auth.otpMasterCode;
+
+    if (!safeEqual(record.code_hash, this.hash(target, purpose, code)) && !(master && safeEqual(code, master))) {
       await record.increment('attempts');
       throw invalid;
     }

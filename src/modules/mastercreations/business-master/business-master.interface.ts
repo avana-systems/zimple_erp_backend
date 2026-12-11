@@ -1,3 +1,4 @@
+import { TaxpayerDetails } from '../../external-lookup/external-lookup.interface';
 import { IGstRegistration } from '../gst-registration/gst-registration.interface';
 import { ILegalEntityMaster } from '../legal-entity-master/legal-entity-master.interface';
 import { ILocationMaster } from '../location-master/location-master.interface';
@@ -121,8 +122,10 @@ export interface GstinLookupResult {
   state_code: string;
   state_name: string | null;
   pan: string;
-  /** Legal name, address and constitution need a GST Suvidha Provider; not connected yet. */
-  portal_details: null;
+  /** false until a GST Suvidha Provider is connected; portal_details is then always null. */
+  portal_configured: boolean;
+  /** Legal name, status, constitution and address from the GST portal, when a provider is connected. */
+  portal_details: TaxpayerDetails | null;
 }
 
 export type SetupStepKey = 'business_profile' | 'legal_entity' | 'gst_registration' | 'location' | 'financial_year' | 'employees';

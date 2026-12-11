@@ -55,19 +55,22 @@ export class AccountsMasterService {
   }
 
   create(auth: BusinessAuthUser, dto: CreateAccountsMasterDto): Promise<AccountsMasterModel> {
-    return this.sequelize.transaction(async (transaction) =>
-      this.accountModel.create(
-        {
-          ...dto,
-          ...(await this.normalise(dto)),
-          business_id: auth.businessId,
-          accounts_master_code: await nextBusinessCode(
-            this.sequelize, transaction, 'accounts.accounts_master', 'accounts_master_code', auth.businessId,
-          ),
-          created_by: auth.actorId,
-        },
-        { transaction },
-      ),
+    return this.sequelize.transaction((transaction) => this.createInTransaction(auth, dto, transaction));
+  }
+
+  /** Same as create, inside the caller's transaction (used for customer credit ledgers). */
+  async createInTransaction(auth: BusinessAuthUser, dto: CreateAccountsMasterDto, transaction: Transaction): Promise<AccountsMasterModel> {
+    return this.accountModel.create(
+      {
+        ...dto,
+        ...(await this.normalise(dto)),
+        business_id: auth.businessId,
+        accounts_master_code: await nextBusinessCode(
+          this.sequelize, transaction, 'accounts.accounts_master', 'accounts_master_code', auth.businessId,
+        ),
+        created_by: auth.actorId,
+      },
+      { transaction },
     );
   }
 
@@ -75,10 +78,17 @@ export class AccountsMasterService {
     return this.create(auth, { ...dto, accounts_group_id: await this.groupIdByKey(auth.businessId, SUPPLIER_GROUP_KEY) });
   }
 
-  async update(auth: BusinessAuthUser, id: string, dto: UpdateAccountsMasterDto): Promise<AccountsMasterModel> {
-    const account = await this.get(auth.businessId, id);
+  async update(auth: BusinessAuthUser, id: string, dto: UpdateAccountsMasterDto, transaction?: Transaction): Promise<AccountsMasterModel> {
+    const account = await this.get(auth.businessId, id, transaction);
 
-    return account.update({ ...dto, ...(await this.normalise(dto)), updated_by: auth.actorId });
+    return account.update({ ...dto, ...(await this.normalise(dto)), updated_by: auth.actorId }, { transaction });
+  }
+
+  /** Id of the account that already carries this GSTIN, if any (GSTINs are unique per business). */
+  async findIdByGstin(businessId: string, gstin: string, transaction?: Transaction): Promise<string | null> {
+    const row = await this.accountModel.findOne({ where: { business_id: businessId, acc_gstin: gstin }, attributes: ['id'], transaction });
+
+    return row?.id ?? null;
   }
 
   async groupIdByKey(businessId: string, key: string, transaction?: Transaction): Promise<string> {

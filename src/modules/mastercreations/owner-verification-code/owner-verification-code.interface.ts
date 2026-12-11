@@ -1,3 +1,5 @@
+import { MobileOtpChannel } from '../../../config/sms.config';
+
 export enum OtpPurpose {
   EmailVerification = 'email_verification',
   MobileVerification = 'mobile_verification',
@@ -33,4 +35,7 @@ export interface IssueOtpInput {
   /** email address or E.164 mobile */
   target: string;
   ownerId?: string | null;
+  /** Mobile OTPs only: WhatsApp number when it differs from the mobile, and a channel the user asked for. */
+  whatsappTo?: string | null;
+  via?: MobileOtpChannel;
 }

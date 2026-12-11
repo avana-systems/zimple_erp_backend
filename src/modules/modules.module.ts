@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AccountsModule } from './accounts/accounts.module';
 import { CustomermgmtModule } from './customermgmt/customermgmt.module';
+import { ExternalLookupModule } from './external-lookup/external-lookup.module';
 import { InventorymgmtModule } from './inventorymgmt/inventorymgmt.module';
 import { LookupModule } from './lookup/lookup.module';
 import { MainModule } from './main/main.module';
@@ -17,6 +18,7 @@ import { SalesmgmtModule } from './salesmgmt/salesmgmt.module';
 @Module({
   imports: [
     NotificationModule,
+    ExternalLookupModule,
     MainModule,
     MastercreationsModule,
     AccountsModule,

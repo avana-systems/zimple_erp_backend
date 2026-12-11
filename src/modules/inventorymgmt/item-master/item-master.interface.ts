@@ -1,3 +1,24 @@
+export const ITEM_STRUCTURES = ['simple', 'hybrid_mother', 'hybrid_child', 'club_master', 'bundle'] as const;
+export type ItemStructure = (typeof ITEM_STRUCTURES)[number];
+
+export const ITEM_GST_TREATMENTS = ['taxable', 'exempt', 'nil_rated', 'non_gst'] as const;
+export type ItemGstTreatment = (typeof ITEM_GST_TREATMENTS)[number];
+
+/**
+ * "Item Inventory Tracking Type" on the item screen, derived from the stored flags:
+ *   simple    plain quantity                                   (no batch / expiry)
+ *   advanced  batch numbers + expiry dates, sold FEFO           (item_is_batch_tracked + item_is_expiry_tracked)
+ *   hybrid    bundle of components taken out of stock on sale  (item_structure = 'bundle')
+ */
+export const ITEM_TRACKING_TYPES = ['simple', 'advanced', 'hybrid'] as const;
+export type ItemTrackingType = (typeof ITEM_TRACKING_TYPES)[number];
+
+export function trackingTypeOf(item: Pick<IItemMaster, 'item_structure' | 'item_is_batch_tracked' | 'item_is_expiry_tracked'>): ItemTrackingType {
+  if (item.item_structure === 'bundle') return 'hybrid';
+
+  return item.item_is_batch_tracked || item.item_is_expiry_tracked ? 'advanced' : 'simple';
+}
+
 /** inventorymgmt.item_master row (client ItemMaster). Prices live on child-barcode lots. */
 export interface IItemMaster {
   business_id: string;
@@ -9,6 +30,8 @@ export interface IItemMaster {
   item_master_product_code: string | null;
   item_unit_id: string;
   item_size: string | null;
+  /** Unit of item_size ("1 Litre"), separate from the stock unit (Pouch). */
+  item_size_unit_id: string | null;
   item_type_id: string;
   item_category_id: string | null;
   item_group_id: string | null;
@@ -17,16 +40,25 @@ export interface IItemMaster {
   item_hsn_id: string | null;
   item_tax_master_id: string;
   item_case_size: string | null;
+  /** Outer pack of item_case_size ("15 Pouches / Box"). */
+  item_case_unit_id: string | null;
+  /** taxable | exempt | nil_rated | non_gst. */
+  item_gst_treatment: ItemGstTreatment;
   item_shelf: string | null;
+  /** Marketing description (e-commerce sync, quotes, POs). */
   item_desc: string | null;
+  /** "Ingredients & Preservatives" as printed on the pack (FSSAI). */
+  item_ingredients_text: string | null;
+  /** Nutrition facts per serving / 100 g, e.g. { "energy_kcal": "900" }. */
+  item_nutrition: Record<string, string> | null;
   item_default_mrp: string | null;
   item_default_sales_rate: string | null;
   item_is_batch_tracked: boolean;
   item_is_expiry_tracked: boolean;
   /** Each unit carries a serial number (SRD 5.31). */
   item_is_serial_tracked: boolean;
-  /** simple | hybrid_mother | hybrid_child | club_master (SRD 5.03-5.07). */
-  item_structure: string;
+  /** simple | hybrid_mother | hybrid_child | club_master (SRD 5.03-5.07) | bundle (the screen's "Hybrid Item"). */
+  item_structure: ItemStructure;
   parent_item_master_id: string | null;
   variant_attributes: Record<string, string> | null;
   is_active: boolean;
@@ -82,3 +114,67 @@ export interface ItemLookupResult {
     expiry_date: string | null;
   } | null;
 }
+
+/** inventorymgmt.item_master_category_link row — a secondary category tree of an item. */
+export interface IItemMasterCategoryLink {
+  business_id: string;
+  id: string;
+  item_master_id: string;
+  item_category_id: string;
+  item_group_id: string | null;
+  item_sub_group_id: string | null;
+  sort_order: number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export type IItemMasterCategoryLinkCreation = Pick<IItemMasterCategoryLink, 'business_id' | 'item_master_id' | 'item_category_id'> &
+  Partial<Pick<IItemMasterCategoryLink, 'item_group_id' | 'item_sub_group_id' | 'sort_order' | 'created_by'>>;
+
+export const ITEM_IMAGE_VIEWS = ['front', 'back', 'side', 'top', 'nutrition', 'lifestyle', 'other'] as const;
+export type ItemImageView = (typeof ITEM_IMAGE_VIEWS)[number];
+
+/** inventorymgmt.item_master_image row — a pack shot; the file is in media storage. */
+export interface IItemMasterImage {
+  business_id: string;
+  id: string;
+  item_master_id: string;
+  image_view: ItemImageView;
+  is_primary: boolean;
+  sort_order: number;
+  storage_key: string;
+  file_name: string;
+  mime_type: string;
+  file_size: number;
+  width_px: number | null;
+  height_px: number | null;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export type IItemMasterImageCreation = Pick<
+  IItemMasterImage,
+  'business_id' | 'item_master_id' | 'image_view' | 'storage_key' | 'file_name' | 'mime_type' | 'file_size'
+> &
+  Partial<Pick<IItemMasterImage, 'is_primary' | 'sort_order' | 'width_px' | 'height_px' | 'created_by'>>;
+
+/** inventorymgmt.item_bundle_component row — component_qty of a component in one unit of a bundle. */
+export interface IItemBundleComponent {
+  business_id: string;
+  id: string;
+  bundle_item_master_id: string;
+  component_item_master_id: string;
+  component_qty: string;
+  sort_order: number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export type IItemBundleComponentCreation = Pick<IItemBundleComponent, 'business_id' | 'bundle_item_master_id' | 'component_item_master_id' | 'component_qty'> &
+  Partial<Pick<IItemBundleComponent, 'sort_order' | 'created_by'>>;

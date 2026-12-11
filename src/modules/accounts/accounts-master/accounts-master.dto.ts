@@ -108,6 +108,12 @@ export class CreateAccountsMasterDto {
   @IsEmail()
   acc_email?: string;
 
+  @ApiPropertyOptional({ example: 'Key FMCG Distributor', description: 'Supplier tier shown on purchase screens' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  acc_supplier_tier?: string;
+
   @ApiPropertyOptional({ example: '0.00', description: 'Opening balance' })
   @IsOptional()
   @IsNumberString()

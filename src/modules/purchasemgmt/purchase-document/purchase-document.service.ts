@@ -17,7 +17,7 @@ import { PurchaseDocConfig } from './purchase-document.interface';
 import { PurchaseHeaderBaseModel, PurchaseLineBaseModel } from './purchase-document.model';
 import { assertApproved } from '../purchase-approval/purchase-approval.util';
 import { findFormula, priceWithFormula } from '../purchase-formula/purchase-formula.util';
-import { computeTaxLine, computeTotals, TaxLineResult } from './purchase-tax.util';
+import { computeTaxLine, computeTotals, DocumentTotals, PurchaseSettlementSummary, summariseLines, TaxLineResult } from './purchase-tax.util';
 
 type Row = Record<string, unknown>;
 
@@ -68,6 +68,16 @@ export interface LinkResult {
 export interface StockPlanLine {
   line: PurchaseLineBaseModel;
   direction: 1 | -1;
+}
+
+/** Header + lines as computed from a request, before anything is written. */
+export interface ComputedDocument {
+  ctx: PurchaseBuildContext;
+  links: LinkResult;
+  headerRow: Row;
+  lineRows: Row[];
+  totals: DocumentTotals;
+  summary: PurchaseSettlementSummary;
 }
 
 /** Body of create / replace: the register's DTO (header fields + lines). */
@@ -123,6 +133,25 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
   /** Blocks cancelling a document that later documents depend on. */
   protected async assertNoDependents(_header: H, _transaction: Transaction): Promise<void> {}
 
+  /** Runs inside the saving transaction after header and lines are written. */
+  protected async afterSave(_ctx: PurchaseBuildContext, _header: H, _dto: Row): Promise<void> {}
+
+  /** Runs inside the posting transaction once the document is posted (payments, …). */
+  protected async afterPost(_auth: BusinessAuthUser, _header: H, _transaction: Transaction): Promise<void> {}
+
+  /** Runs inside the cancelling transaction, before the status changes. */
+  protected async beforeCancel(_auth: BusinessAuthUser, _header: H, _wasPosted: boolean, _transaction: Transaction): Promise<void> {}
+
+  /** Extra fields of the detail response. */
+  protected async detailExtras(_header: H, _lines: L[]): Promise<Row> {
+    return {};
+  }
+
+  /** Extra fields of a preview (checks the screen shows before saving). */
+  protected async previewExtras(_doc: ComputedDocument, _dto: Row): Promise<Row> {
+    return {};
+  }
+
   // ---- column names ------------------------------------------------------------------------------
 
   protected get codeColumn() {
@@ -176,7 +205,30 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
       ),
     ]);
 
-    return { ...header.toJSON(), ...names, lines };
+    const summary = summariseLines(lines.map((l) => l.toJSON() as unknown as Parameters<typeof summariseLines>[0][number]), header.other_discounts);
+
+    return { ...header.toJSON(), ...names, lines, summary, ...(await this.detailExtras(header, lines)) };
+  }
+
+  /**
+   * Live "Settlement & Terms" for the entry screen: validates and computes the request exactly as saving would
+   * (GST per line, totals, round off, tax slabs, units) without writing anything.
+   */
+  async preview(auth: BusinessAuthUser, input: PurchaseDocumentInput, existingId: string | null = null) {
+    const dto = input as unknown as DocumentDto;
+
+    return this.sequelize.transaction(async (transaction) => {
+      const doc = await this.compute(auth, existingId, dto, transaction);
+
+      return {
+        ...doc.headerRow,
+        supplier_name: doc.ctx.supplier.acc_name,
+        location_name: doc.ctx.location.location_name,
+        lines: doc.lineRows,
+        summary: doc.summary,
+        ...(await this.previewExtras(doc, dto)),
+      };
+    });
   }
 
   // ---- writes ------------------------------------------------------------------------------------
@@ -221,8 +273,12 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
 
       let result: StockWarning[] = [];
 
-      if (header.status === DocumentStatus.Posted) {
-        await this.assertNoDependents(header, transaction);
+      const wasPosted = header.status === DocumentStatus.Posted;
+
+      if (wasPosted) await this.assertNoDependents(header, transaction);
+      await this.beforeCancel(auth, header, wasPosted, transaction);
+
+      if (wasPosted) {
 
         if (header.stock_posted && this.config.sourceDocType) {
           ({ warnings: result } = await this.posting.reverseDocument(
@@ -259,7 +315,8 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
     throw new BadRequestException({ message, details: { code, ...extra } });
   }
 
-  private async save(auth: BusinessAuthUser, existing: H | null, dto: DocumentDto, transaction: Transaction): Promise<H> {
+  /** Resolves context and links, builds every line and the totals. Writes nothing and generates no numbers. */
+  protected async compute(auth: BusinessAuthUser, existingId: string | null, dto: DocumentDto, transaction: Transaction): Promise<ComputedDocument> {
     const supplier = await this.accounts.getSupplier(auth.businessId, dto.account_master_id, transaction);
     const location = await this.context.location(auth.businessId, dto.location_master_id, transaction);
     const docDate = dto[this.dateColumn] as string;
@@ -272,7 +329,7 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
       year,
       docDate,
       interState: !!supplier.acc_state_code && supplier.acc_state_code !== location.state_code,
-      existingId: existing?.id ?? null,
+      existingId,
     };
 
     const links = await this.resolveLinks(ctx, dto);
@@ -294,19 +351,12 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
       this.fail((error as Error).message, 'INVALID_AMOUNT');
     }
 
-    let code: number | null = null;
-
-    if (existing === null) {
-      // Takes the business lock, so the generated number below is race free.
-      code = await nextBusinessCode(this.sequelize, transaction, `purchasemgmt.${this.config.reg}`, this.codeColumn, auth.businessId);
-    }
-
-    const docNo = (dto[this.noColumn] as string | undefined)?.trim() || (existing?.get(this.noColumn) as string | null) || (await this.generateNo(ctx));
+    const typedNo = (dto[this.noColumn] as string | undefined)?.trim() || null;
     const headerRow: Row = {
       location_master_id: location.id,
       financial_year_id: year.id,
       financial_year: year.fy_label,
-      [this.noColumn]: docNo,
+      [this.noColumn]: typedNo,
       [this.dateColumn]: docDate,
       account_master_id: supplier.id,
       supplier_gstin: supplier.acc_gstin,
@@ -317,6 +367,22 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
       ...links.header,
       ...this.extraHeader(ctx, dto),
     };
+    const summary = summariseLines(lineRows as unknown as Parameters<typeof summariseLines>[0], totals.other_discounts);
+
+    return { ctx, links, headerRow, lineRows, totals, summary };
+  }
+
+  private async save(auth: BusinessAuthUser, existing: H | null, dto: DocumentDto, transaction: Transaction): Promise<H> {
+    const { ctx, headerRow, lineRows } = await this.compute(auth, existing?.id ?? null, dto, transaction);
+    let code: number | null = null;
+
+    if (existing === null) {
+      // Takes the business lock, so the generated numbers below are race free.
+      code = await nextBusinessCode(this.sequelize, transaction, `purchasemgmt.${this.config.reg}`, this.codeColumn, auth.businessId);
+    }
+
+    headerRow[this.noColumn] =
+      (headerRow[this.noColumn] as string | null | undefined) || (existing?.get(this.noColumn) as string | null) || (await this.generateNo(ctx));
 
     await this.beforeSave(ctx, headerRow, lineRows);
 
@@ -337,6 +403,7 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
       lineRows.map((row) => ({ ...row, business_id: auth.businessId, [this.fkColumn]: header.id })),
       { transaction },
     );
+    await this.afterSave(ctx, header, dto);
 
     return header;
   }
@@ -542,12 +609,13 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
       { status: DocumentStatus.Posted, stock_posted: stockPosted, posted_at: new Date(), posted_by: auth.actorId, updated_by: auth.actorId },
       { transaction },
     );
+    await this.afterPost(auth, header, transaction);
 
     return warnings;
   }
 
   /** e.g. PO/2026-27/00001 — running per register and financial year. */
-  private async generateNo(ctx: PurchaseBuildContext): Promise<string> {
+  protected async generateNo(ctx: PurchaseBuildContext): Promise<string> {
     if (this.docNoRequired) this.fail(`${this.noColumn} (the supplier's document number) is required`, 'DOC_NO_REQUIRED');
 
     const [{ next }] = await this.sequelize.query<{ next: number }>(

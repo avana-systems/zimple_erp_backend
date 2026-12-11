@@ -1,11 +1,14 @@
 import { Module } from '@nestjs/common';
 import { SequelizeModule } from '@nestjs/sequelize';
+import { AccountsMasterModule } from '../../accounts/accounts-master/accounts-master.module';
+import { CentralDataStateModule } from '../../main/central-data-state/central-data-state.module';
+import { CustomerNotificationModule } from '../customer-notification/customer-notification.module';
 import { CustomerMasterController } from './customer-master.controller';
 import { CustomerMasterModel } from './customer-master.model';
 import { CustomerMasterService } from './customer-master.service';
 
 @Module({
-  imports: [SequelizeModule.forFeature([CustomerMasterModel])],
+  imports: [SequelizeModule.forFeature([CustomerMasterModel]), AccountsMasterModule, CentralDataStateModule, CustomerNotificationModule],
   controllers: [CustomerMasterController],
   providers: [CustomerMasterService],
   exports: [CustomerMasterService],

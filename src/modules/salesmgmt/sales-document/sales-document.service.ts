@@ -10,7 +10,7 @@ import { D } from '../../../common/utils/money.util';
 import { SqlWhere, sqlPage } from '../../../common/utils/sql-page.util';
 import { PostingContextService } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
-import { StockWarning } from '../../inventorymgmt/stock-register/stock-register.interface';
+import { StockMovementInput, StockWarning } from '../../inventorymgmt/stock-register/stock-register.interface';
 import { CustomerRow, SalesContextService, SalesLineRequest } from './sales-context.service';
 import { SALES_DOC_CONFIG, SALES_DOC_EXTRA_COLUMNS, SalesDocConfig, SalesDocType } from './sales-document.config';
 import { SalesLineDto, SalesRegisterQueryDto } from './sales-document.dto';
@@ -402,18 +402,26 @@ export abstract class SalesDocumentService {
         type: QueryTypes.SELECT,
         transaction: t,
       });
+      const movements: StockMovementInput[] = fresh
+        .filter((l, i) => built[i].is_stock_tracked && l.item_child_barcode_id)
+        .map((l) => ({
+          location_master_id: location.id,
+          item_master_id: l.item_master_id as string,
+          item_child_barcode_id: l.item_child_barcode_id as string,
+          qty: D(l.item_qty as string).neg().toString(),
+          movement_type: 'delivery_out' as const,
+          source_line_id: l.id as string,
+        }));
+
+      // Bundles leave stock as their components.
+      for (const [i, l] of fresh.entries()) {
+        if (!built[i].is_bundle) continue;
+        movements.push(...(await this.posting.explodeBundleOut(auth.businessId, location.id, l.item_master_id as string, l.item_qty as string, 'delivery_out', l.id as string, t)));
+      }
+
       const result = await this.posting.post(
         { businessId: auth.businessId, actorId: auth.actorId, movementDate: date, sourceDocType: 'sales_delivery_challan', sourceDocId: id },
-        fresh
-          .filter((l, i) => built[i].is_stock_tracked && l.item_child_barcode_id)
-          .map((l) => ({
-            location_master_id: location.id,
-            item_master_id: l.item_master_id as string,
-            item_child_barcode_id: l.item_child_barcode_id as string,
-            qty: D(l.item_qty as string).neg().toString(),
-            movement_type: 'delivery_out' as const,
-            source_line_id: l.id as string,
-          })),
+        movements,
         t,
       );
 

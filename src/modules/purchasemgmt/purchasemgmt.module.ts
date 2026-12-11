@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { CommunityBillModule } from './community-bill/community-bill.module';
+import { PurchaseBillPendingModule } from './purchase-bill-pending/purchase-bill-pending.module';
 import { PurchaseApprovalModule } from './purchase-approval/purchase-approval.module';
 import { PurchaseChallanRegisterModule } from './purchase-challan-register/purchase-challan-register.module';
 import { PurchaseChallanReturnRegisterModule } from './purchase-challan-return-register/purchase-challan-return-register.module';
@@ -16,7 +17,7 @@ import { SupplierStatementModule } from './supplier-statement/supplier-statement
 
 /**
  * Client module `purchasemgmt`: requisitions → supplier quotations → orders (approvals) → GRN (returns) →
- * invoices (community bill import) → returns; formulas, reorder, price history, supplier payments and statements.
+ * invoices (entry screen, held bills, community bill import) → returns; formulas, reorder, price history, supplier payments and statements.
  */
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { SupplierStatementModule } from './supplier-statement/supplier-statement
     SupplierPaymentModule,
     SupplierStatementModule,
     CommunityBillModule,
+    PurchaseBillPendingModule,
   ],
 })
 export class PurchasemgmtModule {}

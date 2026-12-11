@@ -55,6 +55,10 @@ export class AccountsMasterModel extends BusinessBaseModel<IAccountsMaster, IAcc
   @Column(DataType.CITEXT)
   declare acc_email: string | null;
 
+  /** Supplier tier label for purchase screens, e.g. "Key FMCG Distributor". */
+  @Column(DataType.STRING(60))
+  declare acc_supplier_tier: string | null;
+
   @Default('0')
   @Column({ type: DataType.DECIMAL(18, 2), allowNull: false })
   declare acc_opp_bal: string;

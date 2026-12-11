@@ -1,5 +1,6 @@
 /** Key of the seeded account group that holds suppliers. */
 export const SUPPLIER_GROUP_KEY = 'sundry_creditors';
+/** Key of the seeded account group that holds customer credit ledgers. */
 export const CUSTOMER_GROUP_KEY = 'sundry_debtors';
 
 /** accounts.accounts_master row (client AccountsMaster). */
@@ -19,6 +20,7 @@ export interface IAccountsMaster {
   acc_state_code: string | null;
   acc_gstin: string | null;
   acc_pan: string | null;
+  acc_supplier_tier: string | null;
   acc_mob: string | null;
   acc_phone: string | null;
   acc_email: string | null;

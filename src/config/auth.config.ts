@@ -11,6 +11,13 @@ export interface AuthConfig {
   otpTtlMin: number;
   otpMaxAttempts: number;
   otpResendCooldownSec: number;
+  /**
+   * Testing hack: a fixed code (e.g. 123456) accepted in place of any issued OTP. null = off.
+   * Always null when NODE_ENV=production, whatever OTP_MASTER_CODE says.
+   */
+  otpMasterCode: string | null;
+  /** OTP_MASTER_CODE was set but ignored because NODE_ENV=production. */
+  otpMasterCodeBlocked: boolean;
   loginMaxAttempts: number;
   lockoutMin: number;
   /** Issuer label shown in authenticator apps. */
@@ -24,6 +31,13 @@ export default registerAs('auth', (): AuthConfig => {
     throw new Error('ENCRYPTION_KEY must be 32 bytes, base64-encoded (openssl rand -base64 32)');
   }
 
+  const masterCode = (process.env.OTP_MASTER_CODE ?? '').trim();
+  const production = (process.env.NODE_ENV ?? 'development') === 'production';
+
+  if (masterCode && !/^\d{6}$/.test(masterCode)) {
+    throw new Error('OTP_MASTER_CODE must be 6 digits (or empty to turn it off)');
+  }
+
   const int = (name: string, fallback: number) => parseInt(process.env[name] ?? String(fallback), 10);
 
   return {
@@ -35,6 +49,8 @@ export default registerAs('auth', (): AuthConfig => {
     otpTtlMin: int('OTP_TTL_MIN', 10),
     otpMaxAttempts: int('OTP_MAX_ATTEMPTS', 5),
     otpResendCooldownSec: int('OTP_RESEND_COOLDOWN_SEC', 60),
+    otpMasterCode: masterCode && !production ? masterCode : null,
+    otpMasterCodeBlocked: !!masterCode && production,
     loginMaxAttempts: int('LOGIN_MAX_ATTEMPTS', 5),
     lockoutMin: int('LOGIN_LOCKOUT_MIN', 15),
     totpIssuer: process.env.TOTP_ISSUER ?? 'Zimple ERP',

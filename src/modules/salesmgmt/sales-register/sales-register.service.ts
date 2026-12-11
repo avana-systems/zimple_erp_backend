@@ -11,6 +11,8 @@ import { todayIst } from '../../../common/utils/document-status.util';
 import { D, Decimal, money } from '../../../common/utils/money.util';
 import { SqlWhere, sqlPage } from '../../../common/utils/sql-page.util';
 import { toE164 } from '../../../common/utils/phone.util';
+import { LoyaltyRedemption } from '../../customermgmt/customer-loyalty/customer-loyalty.interface';
+import { CustomerLoyaltyService } from '../../customermgmt/customer-loyalty/customer-loyalty.service';
 import { PostingContextService } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
 import { StockMovementInput, StockWarning } from '../../inventorymgmt/stock-register/stock-register.interface';
@@ -40,6 +42,8 @@ interface PaymentPlan {
   paid: Decimal;
   change: Decimal;
   creditNotes: { id: string; amount: Decimal }[];
+  /** "Loyalty Points" payment, applied after the bill is saved. */
+  loyalty: LoyaltyRedemption | null;
 }
 
 /**
@@ -58,6 +62,7 @@ export class SalesRegisterService {
     private readonly context: PostingContextService,
     private readonly posting: StockPostingService,
     private readonly permissions: ActorPermissionService,
+    private readonly loyalty: CustomerLoyaltyService,
     private readonly sequelize: Sequelize,
   ) {}
 
@@ -327,6 +332,7 @@ export class SalesRegisterService {
         `UPDATE salesmgmt.sales_agent_commission SET status = 'cancelled', updated_at = now() WHERE business_id = $1 AND sales_register_id = $2 AND status = 'accrued'`,
         { bind: [auth.businessId, id], transaction },
       );
+      await this.loyalty.reverseForBill(auth, id, transaction);
 
       if (bill.source_doc_type && bill.source_doc_id) {
         const source = SALES_SOURCE_TABLE[bill.source_doc_type];
@@ -550,6 +556,14 @@ export class SalesRegisterService {
       });
     });
 
+    // Bundles ("Hybrid Items") leave stock as their components, FEFO.
+    if (!challanStock) {
+      for (const [i, line] of lineModels.entries()) {
+        if (!built[i].is_bundle) continue;
+        movements.push(...(await this.posting.explodeBundleOut(auth.businessId, location.id, line.item_master_id, line.item_qty!, 'sale', line.id, transaction)));
+      }
+    }
+
     const posted = await this.posting.post(
       {
         businessId: auth.businessId,
@@ -569,6 +583,13 @@ export class SalesRegisterService {
     );
 
     if (dto.sales_agent_master_id) await this.accrueCommission(auth, bill, totals, transaction);
+
+    // Loyalty points on the value not paid with points.
+    await this.loyalty.earnForBill(
+      auth,
+      { id: bill.id, customerId: customer?.id ?? null, businessDate: date, eligibleAmount: total.minus(plan.loyalty?.amount ?? 0) },
+      transaction,
+    );
 
     if (source) {
       const meta = SALES_SOURCE_TABLE[source.type];
@@ -608,6 +629,7 @@ export class SalesRegisterService {
   ): Promise<PaymentPlan> {
     const rows: Record<string, unknown>[] = [];
     const creditNotes: PaymentPlan['creditNotes'] = [];
+    let loyalty: LoyaltyRedemption | null = null;
     let paid = new Decimal(0);
     let cash = new Decimal(0);
 
@@ -637,6 +659,10 @@ export class SalesRegisterService {
         if (amount.gt(note.balance)) throw new BadRequestException({ message: `Credit note balance is ${money(note.balance)}`, details: { code: 'CREDIT_NOTE_BALANCE' } });
 
         creditNotes.push({ id: note.id, amount });
+      }
+      if (mop.mop_type === 'loyalty_points') {
+        if (loyalty) throw new BadRequestException({ message: 'Use one Loyalty Points payment per bill', details: { code: 'LOYALTY_DUPLICATE' } });
+        loyalty = await this.loyalty.planRedeem(auth.businessId, customerId, amount, transaction);
       }
       if (mop.mop_type === 'cash') cash = cash.plus(amount);
 
@@ -671,7 +697,7 @@ export class SalesRegisterService {
       }
     }
 
-    return { rows: rows.filter((r) => (r.mop_id_amount as Decimal).gt(0)), paid, change, creditNotes };
+    return { rows: rows.filter((r) => (r.mop_id_amount as Decimal).gt(0)), paid, change, creditNotes, loyalty };
   }
 
   private async applyPayments(auth: BusinessAuthUser, billId: string, plan: PaymentPlan, transaction: Transaction) {
@@ -690,6 +716,7 @@ export class SalesRegisterService {
         { bind: [auth.businessId, note.id, money(note.amount)], transaction },
       );
     }
+    if (plan.loyalty) await this.loyalty.redeem(auth, plan.loyalty, billId, transaction);
   }
 
   private async accrueCommission(auth: BusinessAuthUser, bill: SalesRegisterModel, totals: SalesTotals, transaction: Transaction) {

@@ -39,8 +39,8 @@ export class ItemClubService {
     await this.sequelize.transaction(async (transaction) => {
       const master = await this.items.get(auth.businessId, masterId, transaction);
 
-      if (['hybrid_mother', 'hybrid_child'].includes(master.item_structure)) {
-        throw new BadRequestException({ message: 'A hybrid product cannot be a club master', details: { code: 'ITEM_STRUCTURE_INVALID' } });
+      if (['hybrid_mother', 'hybrid_child', 'bundle'].includes(master.item_structure)) {
+        throw new BadRequestException({ message: 'A hybrid or bundle product cannot be a club master', details: { code: 'ITEM_STRUCTURE_INVALID' } });
       }
 
       for (const [i, m] of dto.members.entries()) {
@@ -48,7 +48,7 @@ export class ItemClubService {
 
         const member = await this.items.get(auth.businessId, m.item_master_id, transaction);
 
-        if (member.item_structure === 'club_master' || member.item_structure === 'hybrid_mother') {
+        if (member.item_structure === 'club_master' || member.item_structure === 'hybrid_mother' || member.item_structure === 'bundle') {
           throw new BadRequestException({ message: `${member.item_name} is a ${member.item_structure} and cannot be clubbed`, details: { code: 'ITEM_STRUCTURE_INVALID' } });
         }
 

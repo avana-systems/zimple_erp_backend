@@ -24,3 +24,20 @@ export function parseGstin(raw: string): { gstin: string; stateCode: string; pan
 
   return { gstin, stateCode: gstin.slice(0, 2), pan: gstin.slice(2, 12) };
 }
+
+/** UIN (UN bodies, embassies, notified institutions): state + year + 3-letter code + 5 digits + 3 characters. */
+export const UIN_PATTERN = /^[0-9]{4}[A-Z]{3}[0-9]{5}[A-Z0-9]{3}$/;
+
+/**
+ * A GSTIN (checked fully) or a UIN (format only; UINs have no published check digit).
+ * Returns the identifier, its kind and its state code, or null if neither.
+ */
+export function parseGstinOrUin(raw: string): { id: string; kind: 'gstin' | 'uin'; stateCode: string; pan: string | null } | null {
+  const gstin = parseGstin(raw);
+
+  if (gstin) return { id: gstin.gstin, kind: 'gstin', stateCode: gstin.stateCode, pan: gstin.pan };
+
+  const uin = raw.trim().toUpperCase();
+
+  return UIN_PATTERN.test(uin) ? { id: uin, kind: 'uin', stateCode: uin.slice(0, 2), pan: null } : null;
+}

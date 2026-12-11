@@ -86,8 +86,8 @@ export class BusinessMasterController {
   @ApiOperation({
     summary: '"Auto-fetch from GST Portal": validate a GSTIN and return its state and PAN to auto-fill the form',
     description:
-      'Checks the format and check digit only (drives the "Verified" badge). Legal name and address need a GST Suvidha ' +
-      'Provider, which is not connected yet, so portal_details is always null.',
+      'Checks the format and check digit (drives the "Verified" badge). Legal name, status and address come from the GST ' +
+      'portal provider when one is connected (portal_configured=true); until then portal_details is null.',
   })
   @ApiParam({ name: 'gstin', example: '27AABCA9821F1ZS', description: '15-character GSTIN, any case' })
   @ApiDataResponse(200, 'Valid GSTIN', {
@@ -96,6 +96,7 @@ export class BusinessMasterController {
     state_code: '27',
     state_name: 'Maharashtra',
     pan: 'AABCA9821F',
+    portal_configured: false,
     portal_details: null,
   })
   @ApiErrorResponse(400, ['GSTIN_INVALID'], { message: 'Invalid GSTIN', details: { code: 'GSTIN_INVALID', field: 'gstin' } })

@@ -13,6 +13,7 @@ import {
   MaxLength,
   ValidateIf,
 } from 'class-validator';
+import { MOBILE_OTP_CHANNELS, MobileOtpChannel } from '../../../config/sms.config';
 import { IsPassword } from '../../../common/auth/password.decorator';
 import { USERNAME_PATTERN, USERNAME_RULES } from '../../../common/utils/username.util';
 
@@ -143,12 +144,21 @@ export class LoginMfaDto {
 }
 
 export class ForgotPasswordDto {
-  @ApiProperty({ example: 'owner@example.com', description: 'Email (code by email) or mobile (code by SMS)' })
+  @ApiProperty({ example: 'owner@example.com', description: 'Email (code by email) or mobile (code over WhatsApp and/or SMS)' })
   @Transform(trim)
   @IsString()
   @IsNotEmpty()
   @MaxLength(254)
   identifier!: string;
+
+  @ApiPropertyOptional({
+    enum: MOBILE_OTP_CHANNELS,
+    description:
+      'Mobile identifiers only: send the code on this channel ("Send on WhatsApp" / "Send by SMS"). Omitted = server default (WhatsApp first, SMS if WhatsApp fails). WhatsApp goes to the WhatsApp number of the account.',
+  })
+  @IsOptional()
+  @IsIn(MOBILE_OTP_CHANNELS)
+  via?: MobileOtpChannel;
 }
 
 export class ResetPasswordDto {

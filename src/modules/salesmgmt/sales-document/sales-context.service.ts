@@ -65,7 +65,10 @@ export interface BuiltLine {
   row: Record<string, unknown>;
   tax: SalesTaxResult;
   serial_numbers: string[];
+  /** false for bundles: their stock moves through the components (StockPostingService.explodeBundleOut). */
   is_stock_tracked: boolean;
+  /** A hybrid (bundle) item: no lot of its own; selling it takes its components out of stock. */
+  is_bundle: boolean;
 }
 
 /** Settings, customers, shifts, day-end locks and line building shared by POS bills and sales documents. */
@@ -199,8 +202,9 @@ export class SalesContextService {
         item_default_sales_rate: string | null;
         item_default_mrp: string | null;
         is_stock_tracked: boolean;
+        item_structure: string;
       }>(
-        `SELECT im.id, im.item_name, im.is_active, im.item_tax_master_id, im.item_default_sales_rate, im.item_default_mrp, it.is_stock_tracked
+        `SELECT im.id, im.item_name, im.is_active, im.item_tax_master_id, im.item_default_sales_rate, im.item_default_mrp, it.is_stock_tracked, im.item_structure
            FROM inventorymgmt.item_master im JOIN inventorymgmt.item_type it ON it.business_id = im.business_id AND it.id = im.item_type_id
           WHERE im.business_id = $1 AND im.id = $2`,
         { bind: [auth.businessId, itemId], type: QueryTypes.SELECT, transaction },
@@ -208,6 +212,10 @@ export class SalesContextService {
 
       if (!item) fail('item not found', 'ITEM_NOT_FOUND');
       if (!item.is_active) fail(`${item.item_name} is inactive`, 'INACTIVE_REFERENCE');
+
+      const isBundle = item.item_structure === 'bundle';
+
+      if (isBundle) item.is_stock_tracked = false;
 
       const taxId = req.item_tax_master_id ?? item.item_tax_master_id;
       const [tax] = await this.sequelize.query<{ item_tax_rate: string; item_cess_rate: string }>(
@@ -329,6 +337,7 @@ export class SalesContextService {
           tax: amounts,
           serial_numbers: take,
           is_stock_tracked: item.is_stock_tracked,
+          is_bundle: isBundle,
         });
       }
     }
