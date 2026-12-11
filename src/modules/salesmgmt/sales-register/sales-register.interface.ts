@@ -45,6 +45,20 @@ export interface ISalesRegister {
   reprint_count: number;
   last_printed_at: Date | null;
   comments: string | null;
+  customer_state_code: string | null;
+  billing_address: string | null;
+  shipping_address: string | null;
+  scheme_discount_total: string;
+  coupon_discount: string;
+  sales_coupon_id: string | null;
+  coupon_code: string | null;
+  einvoice_status: string;
+  irn: string | null;
+  irn_ack_no: string | null;
+  irn_ack_date: Date | null;
+  signed_qr_code: string | null;
+  eway_bill_no: string | null;
+  eway_bill_date: Date | null;
   status: string;
   cancelled_at: Date | null;
   cancelled_by: string | null;
@@ -85,6 +99,10 @@ export interface ISalesRegisterDetails {
   item_row_total: string;
   discount_override_by: string | null;
   source_line_id: string | null;
+  scheme_discount_amount: string;
+  sales_scheme_id: string | null;
+  scheme_label: string | null;
+  bill_discount_amount: string;
   created_at: Date;
   updated_at: Date;
 }

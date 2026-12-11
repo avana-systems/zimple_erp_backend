@@ -45,6 +45,12 @@ export interface IItemMaster {
   /** taxable | exempt | nil_rated | non_gst. */
   item_gst_treatment: ItemGstTreatment;
   item_shelf: string | null;
+  /** Price look-up code for loose items and weighing-scale labels ("PLU-14"). */
+  item_plu_code: string | null;
+  /** Tile on the POS fast-pick panel, under item_quick_pick_group ("Produce", "Loose Grains"...). */
+  item_is_quick_pick: boolean;
+  item_quick_pick_group: string | null;
+  item_quick_pick_sort: number;
   /** Marketing description (e-commerce sync, quotes, POs). */
   item_desc: string | null;
   /** "Ingredients & Preservatives" as printed on the pack (FSSAI). */

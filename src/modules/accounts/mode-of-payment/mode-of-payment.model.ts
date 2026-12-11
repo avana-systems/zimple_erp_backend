@@ -20,6 +20,12 @@ export class ModeOfPaymentModel extends BusinessBaseModel<IModeOfPayment, IModeO
   @Column({ type: DataType.DECIMAL(7, 4), allowNull: true })
   declare mop_commission_rate: string | null;
 
+  @Column({ type: DataType.STRING(100), allowNull: true })
+  declare mop_upi_vpa: string | null;
+
+  @Column({ type: DataType.STRING(100), allowNull: true })
+  declare mop_upi_payee_name: string | null;
+
   @Column({ type: DataType.UUID, allowNull: true })
   declare mop_commission_ledger_id: string | null;
 

@@ -18,6 +18,7 @@ import { PurchaseHeaderBaseModel, PurchaseLineBaseModel } from './purchase-docum
 import { assertApproved } from '../purchase-approval/purchase-approval.util';
 import { findFormula, priceWithFormula } from '../purchase-formula/purchase-formula.util';
 import { computeTaxLine, computeTotals, DocumentTotals, PurchaseSettlementSummary, summariseLines, TaxLineResult } from './purchase-tax.util';
+import { checkReceiptBatches, receiptDateErrors } from './purchase-batch.util';
 
 type Row = Record<string, unknown>;
 
@@ -166,6 +167,11 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
     return `${this.config.doc}_date`;
   }
 
+  /** GRNs and bills bring new lots in: their batch / expiry are checked. */
+  protected get receivesLots() {
+    return this.config.kind === 'challan' || this.config.kind === 'invoice';
+  }
+
   protected get fkColumn() {
     return `${this.config.reg}_id`;
   }
@@ -219,14 +225,37 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
 
     return this.sequelize.transaction(async (transaction) => {
       const doc = await this.compute(auth, existingId, dto, transaction);
+      const extras = await this.previewExtras(doc, dto);
+      const batchChecks = this.receivesLots
+        ? await checkReceiptBatches(
+            this.sequelize,
+            auth.businessId,
+            doc.ctx.docDate,
+            doc.lineRows.map((r) => ({
+              item_master_id: r.item_master_id as string,
+              batch_no: r.batch_no as string | null,
+              mfg_date: r.mfg_date as string | null,
+              expiry_date: r.expiry_date as string | null,
+              item_child_mrp: r.item_child_mrp as string | null,
+              item_child_barcode_id: (r.item_child_barcode_id as string | null) ?? null,
+            })),
+            doc.ctx.location.id,
+            transaction,
+          )
+        : [];
+      // Errors were already refused by compute(); warnings / info are shown per line.
+      const batchWarnings = batchChecks.flatMap((check, index) =>
+        check.issues.filter((i) => i.severity !== 'error').map((i) => ({ code: i.code, message: `Line ${index + 1}: ${i.message}`, line_no: index + 1 })),
+      );
 
       return {
         ...doc.headerRow,
         supplier_name: doc.ctx.supplier.acc_name,
         location_name: doc.ctx.location.location_name,
-        lines: doc.lineRows,
+        lines: doc.lineRows.map((row, index) => (batchChecks[index] ? { ...row, batch_status: batchChecks[index].status, shelf_life_days: batchChecks[index].shelf_life_days } : row)),
         summary: doc.summary,
-        ...(await this.previewExtras(doc, dto)),
+        ...extras,
+        ...(this.receivesLots ? { warnings: [...((extras.warnings as unknown[] | undefined) ?? []), ...batchWarnings] } : {}),
       };
     });
   }
@@ -515,6 +544,13 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
       expiry_date: dto.expiry_date ?? parent?.expiry_date ?? null,
     };
 
+    // A new lot must have possible dates and must not arrive expired (an existing lot keeps its own).
+    if (this.receivesLots && !lot) {
+      const [error] = receiptDateErrors({ mfg_date: row.mfg_date as string | null, expiry_date: row.expiry_date as string | null }, ctx.docDate);
+
+      if (error) this.fail(`Line ${lineNo}: ${error.message}`, error.code);
+    }
+
     if (this.parentLineColumn) row[this.parentLineColumn] = parentId ?? null;
     if (this.config.hasLot) {
       row.item_child_barcode_id = lot?.id ?? null;
@@ -553,6 +589,24 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
     const plan = await this.stockPlan(header, lines, transaction);
     let warnings: StockWarning[] = [];
     let stockPosted = false;
+
+    // Name the line when a tracked item is missing its batch / expiry (stock posting would refuse it without one).
+    const newLots = plan.filter(({ line, direction }) => direction > 0 && !line.get('item_child_barcode_id'));
+
+    if (newLots.length) {
+      const flags = await this.sequelize.query<{ id: string; item_name: string; item_is_batch_tracked: boolean; item_is_expiry_tracked: boolean }>(
+        'SELECT id, item_name, item_is_batch_tracked, item_is_expiry_tracked FROM inventorymgmt.item_master WHERE business_id = $1 AND id = ANY($2::uuid[])',
+        { bind: [auth.businessId, [...new Set(newLots.map(({ line }) => line.item_master_id))]], type: QueryTypes.SELECT, transaction },
+      );
+      const byId = new Map(flags.map((f) => [f.id, f]));
+
+      for (const { line } of newLots) {
+        const item = byId.get(line.item_master_id);
+
+        if (item?.item_is_batch_tracked && !line.batch_no) this.fail(`Line ${line.line_no}: batch number is required for ${item.item_name}`, 'BATCH_REQUIRED', { line_no: line.line_no });
+        if (item?.item_is_expiry_tracked && !line.expiry_date) this.fail(`Line ${line.line_no}: expiry date is required for ${item.item_name}`, 'EXPIRY_REQUIRED', { line_no: line.line_no });
+      }
+    }
 
     if (plan.length && this.config.sourceDocType) {
       const inputs: StockMovementInput[] = plan.map(({ line, direction }) => {

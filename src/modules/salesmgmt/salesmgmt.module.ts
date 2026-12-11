@@ -16,6 +16,7 @@ import { SalesQuotationRegisterModule } from './sales-quotation-register/sales-q
 import { SalesRegisterModule } from './sales-register/sales-register.module';
 import { SalesReturnRegisterModule } from './sales-return-register/sales-return-register.module';
 import { SalesReturnTypeModule } from './sales-return-type/sales-return-type.module';
+import { SalesSchemeModule } from './sales-scheme/sales-scheme.module';
 import { SalesSettingModule } from './sales-setting/sales-setting.module';
 import { SalesTypeModule } from './sales-type/sales-type.module';
 
@@ -31,6 +32,7 @@ import { SalesTypeModule } from './sales-type/sales-type.module';
     CounterMasterModule,
     SalesAgentMasterModule,
     SalesSettingModule,
+    SalesSchemeModule,
     SalesDocumentModule,
     SalesRegisterModule,
     SalesBillPendingModule,

@@ -38,5 +38,20 @@ export class SalesSettingModel extends BusinessBaseModel<ISalesSetting, ISalesSe
   @Column({ type: DataType.BOOLEAN, allowNull: true })
   declare allow_sale_above_mrp: boolean;
 
+  @Column({ type: DataType.BOOLEAN, allowNull: false })
+  declare scale_barcode_enabled: boolean;
+
+  @Column({ type: DataType.STRING(30), allowNull: false })
+  declare scale_barcode_prefixes: string;
+
+  @Column({ type: DataType.SMALLINT, allowNull: false })
+  declare scale_plu_length: number;
+
+  @Column({ type: DataType.STRING(10), allowNull: false })
+  declare scale_value_type: string;
+
+  @Column({ type: DataType.SMALLINT, allowNull: false })
+  declare scale_value_decimals: number;
+
   declare version: number;
 }

@@ -6,6 +6,7 @@ import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { D, money, qty, rate4 } from '../../../common/utils/money.util';
 import { PostingLocation } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
+import { parseScaleLabel } from './sales-pricing.util';
 import { computeSalesLine, SalesTaxResult } from './sales-tax.util';
 
 export interface SalesSettingRow {
@@ -21,6 +22,11 @@ export interface SalesSettingRow {
   credit_note_prefix: string;
   credit_note_validity_days: number;
   allow_sale_above_mrp: boolean;
+  scale_barcode_enabled: boolean;
+  scale_barcode_prefixes: string;
+  scale_plu_length: number;
+  scale_value_type: string;
+  scale_value_decimals: number;
 }
 
 export interface CustomerRow {
@@ -33,6 +39,11 @@ export interface CustomerRow {
   customer_credit_limit: string | null;
   customer_account_id: string | null;
   is_active: boolean;
+  customer_tier?: string | null;
+  customer_add1?: string | null;
+  customer_add2?: string | null;
+  customer_city?: string | null;
+  customer_pincode?: string | null;
 }
 
 /** One requested sales line (scan or pick). */
@@ -108,7 +119,7 @@ export class SalesContextService {
   }
 
   /** Inter-state only for a GST-registered customer in another state (B2C counter sales are local). */
-  interState(location: PostingLocation, customer: CustomerRow | null): boolean {
+  interState(location: PostingLocation, customer: Pick<CustomerRow, 'customer_gstin' | 'customer_state_code'> | null): boolean {
     return !!customer?.customer_gstin && !!customer.customer_state_code && customer.customer_state_code !== location.state_code;
   }
 
@@ -183,6 +194,28 @@ export class SalesContextService {
       let itemId = req.item_master_id;
       let lotId = req.item_child_barcode_id;
       let barcode: string | null = null;
+      /** Quantity sold: item_qty, or weight read from a weighing-scale label × item_qty (labels scanned). */
+      let lineQty = req.item_qty;
+      const scale = req.code && !itemId ? parseScaleLabel(o.settings, req.code) : null;
+
+      if (scale) {
+        const [plu] = await this.sequelize.query<{ id: string; item_default_sales_rate: string | null }>(
+          `SELECT id, item_default_sales_rate FROM inventorymgmt.item_master WHERE business_id = $1 AND ltrim(item_plu_code, '0') = ltrim($2, '0') AND $2 ~ '^[0-9]+$'`,
+          { bind: [auth.businessId, scale.plu], type: QueryTypes.SELECT, transaction },
+        );
+
+        if (!plu) fail(`no item with PLU ${scale.plu} (scale label ${req.code})`, 'PLU_NOT_FOUND');
+        itemId = plu.id;
+        barcode = req.code!;
+        if (scale.qty) lineQty = qty(D(scale.qty).times(req.item_qty));
+        else {
+          const rate = req.item_sale_rate ?? plu.item_default_sales_rate;
+
+          if (!rate || D(rate).lte(0)) fail(`price label needs a sale rate on PLU ${scale.plu}`, 'RATE_REQUIRED');
+          lineQty = qty(D(scale.amount).div(rate).times(req.item_qty));
+          if (D(lineQty).lte(0)) fail('scale label quantity is zero', 'INVALID_QTY');
+        }
+      }
 
       if (req.code && !itemId) {
         const resolved = await this.resolveCode(auth.businessId, req.code, transaction);
@@ -237,16 +270,16 @@ export class SalesContextService {
         );
 
         if (!lot || lot.item_master_id !== itemId) fail('lot does not belong to the item', 'LOT_ITEM_MISMATCH');
-        slices = [{ lot, qty: req.item_qty }];
+        slices = [{ lot, qty: lineQty }];
       } else if (o.allocateLots && item.is_stock_tracked) {
-        const picks = await this.posting.allocate(auth.businessId, o.location.id, itemId, req.item_qty, transaction);
+        const picks = await this.posting.allocate(auth.businessId, o.location.id, itemId, lineQty, transaction);
 
         slices = picks.map((p) => ({
           lot: { id: p.item_child_barcode_id, item_child_barcode: p.item_child_barcode, item_child_purchase_rate: p.item_child_purchase_rate, item_child_mrp: p.item_child_mrp, item_child_sales_rate: p.item_child_sales_rate },
           qty: p.qty,
         }));
       } else {
-        slices = [{ lot: null, qty: req.item_qty }];
+        slices = [{ lot: null, qty: lineQty }];
       }
 
       // Documents without a lot are priced from the newest lot in stock at the location (then any lot).
@@ -269,7 +302,7 @@ export class SalesContextService {
       const serials = [...(req.serial_numbers ?? [])];
       const pctFromAmount =
         !req.discount_pct && req.discount_amount && slices.length > 1
-          ? D(req.discount_amount).div(D(req.item_qty).times(req.item_sale_rate ?? slices[0].lot?.item_child_sales_rate ?? item.item_default_sales_rate ?? 1)).times(100).toFixed(4)
+          ? D(req.discount_amount).div(D(lineQty).times(req.item_sale_rate ?? slices[0].lot?.item_child_sales_rate ?? item.item_default_sales_rate ?? 1)).times(100).toFixed(4)
           : undefined;
 
       for (const slice of slices) {
@@ -345,12 +378,13 @@ export class SalesContextService {
     return out.map((l, i) => ({ ...l, row: { ...l.row, line_no: i + 1 } }));
   }
 
-  private async resolveCode(businessId: string, code: string, transaction: Transaction) {
+  async resolveCode(businessId: string, code: string, transaction?: Transaction) {
     const value = code.trim();
     const [row] = await this.sequelize.query<{ item_master_id: string; item_child_barcode_id: string | null }>(
       `SELECT item_master_id, id AS item_child_barcode_id FROM inventorymgmt.item_child_barcode WHERE business_id = $1 AND item_child_barcode = $2
        UNION ALL SELECT item_master_id, NULL FROM inventorymgmt.item_barcode WHERE business_id = $1 AND item_barcode = $2
        UNION ALL SELECT id, NULL FROM inventorymgmt.item_master WHERE business_id = $1 AND item_master_product_code = $2
+       UNION ALL SELECT id, NULL FROM inventorymgmt.item_master WHERE business_id = $1 AND ltrim(item_plu_code, '0') = ltrim($2, '0') AND $2 ~ '^[0-9]+$'
        LIMIT 1`,
       { bind: [businessId, value], type: QueryTypes.SELECT, transaction },
     );

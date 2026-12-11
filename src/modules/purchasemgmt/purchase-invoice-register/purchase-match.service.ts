@@ -59,6 +59,11 @@ export class PurchaseMatchService {
     @Inject(GSTR2B_PROVIDER) private readonly gstr2b: Gstr2bProvider,
   ) {}
 
+  /** Which GST Suvidha Provider serves GSTR-2B, and whether one is connected (screen header "GSTR-2B Sync"). */
+  get gstr2bProvider() {
+    return { provider: this.gstr2b.name, configured: this.gstr2b.configured };
+  }
+
   /**
    * Compares invoice lines (by item) with the linked PO and GRN.
    *  - With a GRN, the expected quantity is what was received; every GRN item must be billed.

@@ -69,6 +69,10 @@ export class PurchaseInvoiceRegisterModel extends PurchaseHeaderBaseModel<IPurch
 
   @Column(DataType.TEXT)
   declare itc_remarks: string | null;
+
+  /** "Purchase Entry Counter #01": counter the bill was keyed in at (same location). */
+  @Column(DataType.UUID)
+  declare counter_master_id: string | null;
 }
 
 /** purchasemgmt.purchase_invoice_register_details (client PurchaseInvoiceRegisterDetails). */

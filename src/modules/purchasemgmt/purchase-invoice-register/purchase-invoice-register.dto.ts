@@ -105,6 +105,11 @@ export class SavePurchaseInvoiceRegisterDto extends PurchaseDocumentBaseDto {
   @MaxLength(100)
   transporter_name?: string;
 
+  @ApiPropertyOptional({ format: 'uuid', description: '"Purchase Entry Counter" the bill is keyed in at (active, same location)' })
+  @IsOptional()
+  @IsUUID()
+  counter_master_id?: string;
+
   @ApiPropertyOptional({ format: 'uuid', description: 'Held bill this entry was recalled from; discarded once the invoice is saved' })
   @IsOptional()
   @IsUUID()

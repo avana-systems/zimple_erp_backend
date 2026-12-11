@@ -34,6 +34,7 @@ export interface IPurchaseInvoiceRegister extends IPurchaseHeader {
   itc_status: ItcStatus;
   itc_checked_at: Date | null;
   itc_remarks: string | null;
+  counter_master_id: string | null;
 }
 
 /** purchasemgmt.purchase_invoice_register_details row (client PurchaseInvoiceRegisterDetails). */

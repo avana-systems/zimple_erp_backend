@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -7,12 +7,15 @@ import {
   IsBoolean,
   IsDateString,
   IsIn,
+  IsInt,
   IsNumberString,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
+  Max,
   MaxLength,
+  Min,
   ValidateNested,
 } from 'class-validator';
 import { SalesLineDto, SalesPaymentDto } from '../sales-document/sales-document.dto';
@@ -47,6 +50,36 @@ export class CreateSalesBillDto {
   @MaxLength(16)
   customer_phone?: string;
 
+  @ApiPropertyOptional({ example: '07AAACB2143D1ZT', description: '"+ B2B GSTIN": buyer GSTIN / UIN for this bill (overrides the customer master); decides inter-state' })
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+  @IsString()
+  @MaxLength(15)
+  customer_gstin?: string;
+
+  @ApiPropertyOptional({ example: 'B-4/12, Model Town Ext., Delhi - 110009', description: "Defaults to the customer's address" })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  billing_address?: string;
+
+  @ApiPropertyOptional({ description: 'Delivery address when different from billing' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  shipping_address?: string;
+
+  @ApiPropertyOptional({ example: 'DIWALI100', description: '"Apply Coupon"' })
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+  @Matches(/^[A-Z0-9_-]{3,30}$/)
+  coupon_code?: string;
+
+  @ApiPropertyOptional({ default: true, description: 'false = bill without automatic schemes' })
+  @IsOptional()
+  @IsBoolean()
+  apply_schemes?: boolean;
+
   @ApiPropertyOptional({ format: 'uuid', description: 'Defaults to the first sales type (Retail)' })
   @IsOptional()
   @IsUUID()
@@ -75,7 +108,10 @@ export class CreateSalesBillDto {
   @IsNumberString()
   other_charges?: string;
 
-  @ApiPropertyOptional({ example: '0.00', description: 'Bill-level discount; above the limit needs salesmgmt.discount.override' })
+  @ApiPropertyOptional({
+    example: '0.00',
+    description: 'Bill-level discount (in sale-rate terms: GST-inclusive when rates include GST). Spread over the lines before GST; above the limit needs salesmgmt.discount.override',
+  })
   @IsOptional()
   @IsNumberString()
   other_discounts?: string;
@@ -192,3 +228,44 @@ export class PrintQueryDto {
   @IsIn(['true', 'false'])
   reprint?: string;
 }
+
+export class UpdateEinvoiceDto {
+  @ApiPropertyOptional({ enum: ['pending', 'generated', 'failed', 'cancelled'] })
+  @IsOptional()
+  @IsIn(['pending', 'generated', 'failed', 'cancelled'])
+  einvoice_status?: string;
+
+  @ApiPropertyOptional({ description: 'Invoice Reference Number (64 hex)' }) @IsOptional() @Matches(/^[a-fA-F0-9]{64}$/) irn?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(20) irn_ack_no?: string;
+  @ApiPropertyOptional() @IsOptional() @IsDateString() irn_ack_date?: string;
+  @ApiPropertyOptional({ description: 'Signed QR payload from the IRP' }) @IsOptional() @IsString() @MaxLength(4000) signed_qr_code?: string;
+  @ApiPropertyOptional() @IsOptional() @Matches(/^\d{12}$/) eway_bill_no?: string;
+  @ApiPropertyOptional() @IsOptional() @IsDateString() eway_bill_date?: string;
+}
+
+export class PosContextQueryDto {
+  @ApiProperty({ format: 'uuid' }) @IsUUID() location_master_id!: string;
+  @ApiPropertyOptional({ format: 'uuid', description: 'This till ("POS Counter #02")' }) @IsOptional() @IsUUID() counter_master_id?: string;
+}
+
+export class QuickPickQueryDto {
+  @ApiProperty({ format: 'uuid' }) @IsUUID() location_master_id!: string;
+  @ApiPropertyOptional({ example: 'Produce', description: 'One fast-pick tab only' }) @IsOptional() @IsString() @MaxLength(40) group?: string;
+}
+
+export class PosScanQueryDto {
+  @ApiProperty({ format: 'uuid' }) @IsUUID() location_master_id!: string;
+  @ApiProperty({ example: '8904004400', description: 'Barcode, lot barcode, product code, PLU or weighing-scale label' }) @IsString() @MaxLength(64) code!: string;
+  @ApiPropertyOptional({ format: 'uuid', description: 'For tier-only schemes' }) @IsOptional() @IsUUID() customer_master_id?: string;
+}
+
+export class PosCustomerLookupQueryDto {
+  @ApiProperty({ example: '9810923811', description: 'Mobile number (any format)' }) @IsString() @MaxLength(20) phone!: string;
+}
+
+export class PosUpiQrQueryDto {
+  @ApiPropertyOptional({ format: 'uuid', description: 'UPI payment mode; default: first active UPI mode with a UPI ID' }) @IsOptional() @IsUUID() mode_of_payment_id?: string;
+  @ApiProperty({ example: '1693.00' }) @IsNumberString() amount!: string;
+  @ApiPropertyOptional({ example: 'BL/24-25/RET-8941', description: 'Shown in the payer app as the transaction note' }) @IsOptional() @IsString() @MaxLength(35) note?: string;
+}
+

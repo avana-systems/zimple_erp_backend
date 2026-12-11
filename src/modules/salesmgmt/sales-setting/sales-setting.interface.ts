@@ -13,6 +13,11 @@ export interface ISalesSetting {
   credit_note_prefix: string;
   credit_note_validity_days: number;
   allow_sale_above_mrp: boolean;
+  scale_barcode_enabled: boolean;
+  scale_barcode_prefixes: string;
+  scale_plu_length: number;
+  scale_value_type: string;
+  scale_value_decimals: number;
   created_at: Date;
   updated_at: Date;
   created_by: string | null;

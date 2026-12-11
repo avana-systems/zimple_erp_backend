@@ -3,7 +3,15 @@ import { ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { CurrentUser, RequirePermission } from '../../../common/auth/decorators';
 import { ApiDataResponse, ApiErrorResponse } from '../../../common/decorators/api-envelope.decorator';
-import { CreateCustomerMasterDto, CustomerQueryDto, CustomerStatementQueryDto, QuickCustomerDto, UpdateCustomerMasterDto } from './customer-master.dto';
+import {
+  CreateCustomerMasterDto,
+  CustomerAuditQueryDto,
+  CustomerQueryDto,
+  CustomerStatementQueryDto,
+  CustomerSupplyTypeQueryDto,
+  QuickCustomerDto,
+  UpdateCustomerMasterDto,
+} from './customer-master.dto';
 import { CREDIT_PERIOD_PRESETS, CUSTOMER_TIERS, CUSTOMER_TYPES } from './customer-master.interface';
 import { CustomerMasterService } from './customer-master.service';
 
@@ -27,6 +35,10 @@ const EXAMPLE_CUSTOMER = {
   customer_contact_person: 'Vikas Sharma',
   customer_location_id: 'a71e…',
   customer_gstin: '07AAACS1429B1Z4',
+  customer_gstin_status: 'Active',
+  customer_gstin_taxpayer_type: 'Regular',
+  customer_gstin_legal_name: 'Anjali Agarwal',
+  customer_gstin_verified_at: '2026-12-11T05:54:00.000Z',
   customer_phone: '+919810123456',
   customer_is_whatsapp_same: true,
   customer_whatsapp: '+919810123456',
@@ -97,6 +109,95 @@ export class CustomerMasterController {
   @ApiErrorResponse(400, ['GSTIN_INVALID'], { message: 'Invalid GSTIN / UIN', details: { code: 'GSTIN_INVALID', field: 'customer_gstin' } })
   checkGstin(@CurrentUser() user: BusinessAuthUser, @Param('gstin') gstin: string) {
     return this.customers.checkGstin(user.businessId, gstin);
+  }
+
+  @Get('next-code')
+  @RequirePermission('customermgmt.customer.manage')
+  @ApiOperation({
+    summary: '"Customer Code: Auto-generated" on a New Customer form',
+    description: 'A preview: the code is assigned when the customer is saved, so another user saving first takes it.',
+  })
+  @ApiDataResponse(200, 'Next code', { next_customer_master_code: 422 })
+  nextCode(@CurrentUser() user: BusinessAuthUser) {
+    return this.customers.nextCode(user.businessId);
+  }
+
+  @Get('supply-type')
+  @RequirePermission('customermgmt.customer.view')
+  @ApiOperation({
+    summary: '"Place of Supply Rules": intra-state (CGST+SGST) or inter-state (IGST) for the form as typed',
+    description: 'Compares the state of the originating location with state_code, or with the state of customer_gstin.',
+  })
+  @ApiDataResponse(200, 'Supply type', {
+    origin_location_id: 'a71e…',
+    origin_state_code: '07',
+    place_of_supply_state_code: '07',
+    place_of_supply_state_name: 'Delhi',
+    supply_type: 'intra_state',
+    tax_split: 'CGST+SGST',
+    label: 'Intra-State CGST+SGST',
+  })
+  @ApiErrorResponse(400, ['GSTIN_INVALID', 'GSTIN_STATE_MISMATCH', 'STATE_UNKNOWN', 'LOCATION_STATE_MISSING'], {
+    message: 'Unknown GST state code',
+    details: { code: 'STATE_UNKNOWN', field: 'state_code' },
+  })
+  @ApiErrorResponse(404, ['LOCATION_NOT_FOUND'], { message: 'Location not found', details: { code: 'LOCATION_NOT_FOUND', field: 'location_id' } })
+  supplyType(@CurrentUser() user: BusinessAuthUser, @Query() query: CustomerSupplyTypeQueryDto) {
+    return this.customers.supplyType(user.businessId, query);
+  }
+
+  @Get(':id/audit')
+  @RequirePermission('customermgmt.customer.view')
+  @ApiOperation({
+    summary: '"View / Audit": change history of the customer, newest first',
+    description: 'One entry per create, quick add, edit and GSTIN re-check, with each changed field as { from, to }. Edits that changed nothing are not listed.',
+  })
+  @ApiDataResponse(200, 'History page', {
+    data: [
+      {
+        id: '5d0e…',
+        action: 'update',
+        customer_version: 4,
+        changes: { customer_credit_limit: { from: '200000.00', to: '300000.00' } },
+        changed_fields: ['customer_credit_limit'],
+        created_at: '2026-12-11T05:54:00.000Z',
+        created_by: 'b1c2…',
+        created_by_name: 'Rajesh Sharma',
+      },
+    ],
+    total: 1,
+    page: 1,
+    pageSize: 50,
+  })
+  @ApiErrorResponse(404, ['CUSTOMER_NOT_FOUND'], { message: 'Customer not found', details: { code: 'CUSTOMER_NOT_FOUND' } })
+  audit(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Query() query: CustomerAuditQueryDto) {
+    return this.customers.auditTrail(user.businessId, id, query);
+  }
+
+  @Post(':id/gstin/verify')
+  @RequirePermission('customermgmt.customer.manage')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: '"GSTIN Verified & Active": check the saved GSTIN / UIN on the GST portal again and store the answer',
+    description:
+      'The answer is also stored automatically whenever a new GSTIN is saved. checked=false means no GST Suvidha Provider is connected (or it did not answer); the saved check is then unchanged.',
+  })
+  @ApiDataResponse(200, 'Check result', {
+    portal_configured: true,
+    provider: 'gsp',
+    checked: true,
+    customer_gstin: '07AAACS1429B1Z4',
+    customer_gstin_status: 'Active',
+    customer_gstin_taxpayer_type: 'Regular',
+    customer_gstin_legal_name: 'Anjali Agarwal',
+    customer_gstin_verified_at: '2026-12-11T05:54:00.000Z',
+    is_active_taxpayer: true,
+    portal_details: null,
+  })
+  @ApiErrorResponse(400, ['GSTIN_MISSING'], { message: 'The customer has no GSTIN / UIN', details: { code: 'GSTIN_MISSING', field: 'customer_gstin' } })
+  @ApiErrorResponse(404, ['CUSTOMER_NOT_FOUND'], { message: 'Customer not found', details: { code: 'CUSTOMER_NOT_FOUND' } })
+  verifyGstin(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.customers.verifyGstin(user, id);
   }
 
   @Get(':id')

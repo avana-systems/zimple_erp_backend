@@ -1,11 +1,24 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { QueryTypes } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { todayIst } from '../../../common/utils/document-status.util';
 import { D, Decimal, money, qty } from '../../../common/utils/money.util';
 import { AccountsMasterService } from '../../accounts/accounts-master/accounts-master.service';
 import { SupplierPaymentService } from '../supplier-payment/supplier-payment.service';
-import { ImportLinesQueryDto, PurchaseItemSearchQueryDto, PurchaseScanQueryDto, QuickCategoriesQueryDto } from './purchase-entry.dto';
+import { PostingContextService } from '../../inventorymgmt/stock-register/posting-context.service';
+import { checkReceiptBatches } from '../purchase-document/purchase-batch.util';
+import {
+  BatchCheckQueryDto,
+  FrequentSuppliersQueryDto,
+  ImportLinesQueryDto,
+  PurchaseEntryContextQueryDto,
+  PurchaseItemSearchQueryDto,
+  PurchaseScanQueryDto,
+  QuickCategoriesQueryDto,
+} from './purchase-entry.dto';
+import { PurchaseInvoiceRegisterService } from './purchase-invoice-register.service';
+import { PurchaseMatchService } from './purchase-match.service';
 
 type Row = Record<string, unknown>;
 
@@ -22,6 +35,9 @@ export interface PurchaseItemRow {
   item_category_name: string | null;
   item_brand_name: string | null;
   item_unit_name: string | null;
+  /** Pack the item is bought in ("Pouch Pack (Box of 15)"): units per case and the case unit. */
+  item_case_size: string | null;
+  item_case_unit_name: string | null;
   item_hsn: string | null;
   item_tax_master_id: string | null;
   gst_rate: string | null;
@@ -50,7 +66,7 @@ const ITEM_SELECT = `
          im.item_structure <> 'bundle' AS purchasable,
          (SELECT b.item_barcode FROM inventorymgmt.item_barcode b
            WHERE b.business_id = im.business_id AND b.item_master_id = im.id ORDER BY b.is_primary DESC, b.item_barcode_code LIMIT 1) AS item_barcode,
-         im.item_category_id, c.item_category_name, br.item_brand_name, u.item_unit_name, h.item_hsn,
+         im.item_category_id, c.item_category_name, br.item_brand_name, u.item_unit_name, im.item_case_size, cu.item_unit_name AS item_case_unit_name, h.item_hsn,
          t.id AS item_tax_master_id, t.item_tax_rate AS gst_rate, t.item_cess_rate AS cess_rate,
          im.item_default_mrp, im.item_default_sales_rate, im.item_is_batch_tracked, im.item_is_expiry_tracked, im.item_is_serial_tracked,
          COALESCE((SELECT sum(sr.item_qty) FROM inventorymgmt.stock_register sr
@@ -65,6 +81,7 @@ const ITEM_SELECT = `
     LEFT JOIN inventorymgmt.item_category c ON c.business_id = im.business_id AND c.id = im.item_category_id
     LEFT JOIN inventorymgmt.item_brand br ON br.business_id = im.business_id AND br.id = im.item_brand_id
     LEFT JOIN inventorymgmt.item_unit u ON u.business_id = im.business_id AND u.id = im.item_unit_id
+    LEFT JOIN inventorymgmt.item_unit cu ON cu.business_id = im.business_id AND cu.id = im.item_case_unit_id
     LEFT JOIN inventorymgmt.item_hsn h ON h.business_id = im.business_id AND h.id = im.item_hsn_id
     LEFT JOIN inventorymgmt.item_tax_master t ON t.business_id = im.business_id AND t.id = im.item_tax_master_id
     LEFT JOIN LATERAL (
@@ -91,7 +108,173 @@ export class PurchaseEntryService {
     private readonly sequelize: Sequelize,
     private readonly accounts: AccountsMasterService,
     private readonly payments: SupplierPaymentService,
+    private readonly posting: PostingContextService,
+    private readonly invoices: PurchaseInvoiceRegisterService,
+    private readonly match: PurchaseMatchService,
   ) {}
+
+  // ------------------------------------------------------------------ screen context
+
+  /**
+   * Everything the entry screen shows around the grid, in one call: receiving location, financial year / quarter
+   * ("FY 2024-25 (Q3)") and whether the period accepts bills, the next bill number ("PINV/24-25/0895 (Draft)", not
+   * reserved), the location's GST registration ("GSTN Active", e-invoice / e-way flags) and GSP connection, who is
+   * entering the bill and their role, the "Recall Held Bills" badge, posted bills still awaiting GSTR-2B, and the
+   * purchase counter with its open shift ("Terminal 04 · Shift"). A missing year or closed period is reported in
+   * `can_post` / `blockers` rather than refused, so the screen can still open.
+   */
+  async context(auth: BusinessAuthUser, q: PurchaseEntryContextQueryDto) {
+    const businessId = auth.businessId;
+    const billDate = q.bill_date ?? todayIst();
+    const location = await this.posting.location(businessId, q.location_master_id);
+
+    const [[year], [gst], [badges], counters, [person]] = await Promise.all([
+      this.sequelize.query<{ id: string; fy_label: string; start_date: string; end_date: string; books_begin_date: string; status: string; period_no: number | null; period_status: string | null }>(
+        `SELECT y.id, y.fy_label, y.start_date, y.end_date, y.books_begin_date, y.status, p.period_no, p.status AS period_status
+           FROM accounts.financial_year y
+           LEFT JOIN accounts.financial_period p ON p.business_id = y.business_id AND p.financial_year_id = y.id AND $3::date BETWEEN p.start_date AND p.end_date
+          WHERE y.business_id = $1 AND y.legal_entity_master_id = $2 AND $3::date BETWEEN y.start_date AND y.end_date`,
+        { bind: [businessId, location.legal_entity_master_id, billDate], type: QueryTypes.SELECT },
+      ),
+      this.sequelize.query<{ id: string; gstin: string; state_code: string; registration_type: string; einvoice_enabled: boolean; ewaybill_enabled: boolean; is_active: boolean; effective_from: string; effective_to: string | null }>(
+        `SELECT g.id, g.gstin, g.state_code, g.registration_type, g.einvoice_enabled, g.ewaybill_enabled, g.is_active, g.effective_from, g.effective_to
+           FROM mastercreations.location_master l
+           JOIN mastercreations.gst_registration g ON g.business_id = l.business_id AND g.id = l.gst_registration_id
+          WHERE l.business_id = $1 AND l.id = $2`,
+        { bind: [businessId, location.id], type: QueryTypes.SELECT },
+      ),
+      this.sequelize.query<{ held_bills: number; itc_pending: number; drafts: number }>(
+        `SELECT (SELECT count(*)::int FROM purchasemgmt.purchase_bill_pending WHERE business_id = $1 AND location_master_id = $2) AS held_bills,
+                (SELECT count(*)::int FROM purchasemgmt.purchase_invoice_register
+                  WHERE business_id = $1 AND location_master_id = $2 AND status = 'posted' AND itc_status = 'pending') AS itc_pending,
+                (SELECT count(*)::int FROM purchasemgmt.purchase_invoice_register
+                  WHERE business_id = $1 AND location_master_id = $2 AND status = 'draft') AS drafts`,
+        { bind: [businessId, location.id], type: QueryTypes.SELECT },
+      ),
+      this.sequelize.query<{ id: string; counter_master_code: number; counter_name: string; counter_device_id: string | null; shift: Row | null }>(
+        `SELECT c.id, c.counter_master_code, c.counter_name, c.counter_device_id,
+                (SELECT json_build_object('cashier_shift_id', s.id, 'cashier_shift_code', s.cashier_shift_code, 'business_date', s.business_date,
+                                          'opened_at', s.opened_at, 'employee_master_id', s.employee_master_id,
+                                          'employee_name', (SELECT trim(e.first_name || ' ' || coalesce(e.last_name, '')) FROM mastercreations.employee_master e
+                                                             WHERE e.business_id = s.business_id AND e.id = s.employee_master_id))
+                   FROM salesmgmt.cashier_shift s
+                  WHERE s.business_id = c.business_id AND s.counter_master_id = c.id AND s.status = 'open'
+                  ORDER BY s.opened_at DESC LIMIT 1) AS shift
+           FROM salesmgmt.counter_master c
+          WHERE c.business_id = $1 AND c.location_master_id = $2 AND c.is_active AND ($3::uuid IS NULL OR c.id = $3)
+          ORDER BY c.counter_master_code`,
+        { bind: [businessId, location.id, q.counter_master_id ?? null], type: QueryTypes.SELECT },
+      ),
+      auth.principal === 'employee'
+        ? this.sequelize.query<{ name: string; roles: string[] | null }>(
+            `SELECT trim(e.first_name || ' ' || coalesce(e.last_name, '')) AS name,
+                    (SELECT array_agg(DISTINCT r.role_name ORDER BY r.role_name)
+                       FROM mastercreations.employee_role_scope rs
+                       JOIN mastercreations.role_master r ON r.business_id = rs.business_id AND r.id = rs.role_master_id
+                      WHERE rs.business_id = e.business_id AND rs.employee_master_id = e.id
+                        AND (rs.location_master_id IS NULL OR rs.location_master_id = $3)
+                        AND rs.valid_from <= now() AND (rs.valid_to IS NULL OR rs.valid_to > now())) AS roles
+               FROM mastercreations.employee_master e WHERE e.business_id = $1 AND e.id = $2`,
+            { bind: [businessId, auth.employeeId, location.id], type: QueryTypes.SELECT },
+          )
+        : this.sequelize.query<{ name: string; roles: string[] | null }>(
+            `SELECT trim(first_name || ' ' || coalesce(last_name, '')) AS name, ARRAY['Owner']::text[] AS roles FROM mastercreations.owner_master WHERE id = $1`,
+            { bind: [auth.ownerId], type: QueryTypes.SELECT },
+          ),
+    ]);
+
+    if (q.counter_master_id && !counters.length) {
+      throw new BadRequestException({ message: 'Counter not found, inactive or at another location', details: { code: 'COUNTER_NOT_FOUND' } });
+    }
+
+    const blockers: { code: string; message: string }[] = [];
+
+    if (!year) blockers.push({ code: 'NO_FINANCIAL_YEAR', message: `No financial year covers ${billDate}` });
+    else {
+      if (year.status !== 'open') blockers.push({ code: 'FINANCIAL_YEAR_CLOSED', message: `Financial year ${year.fy_label} is closed` });
+      if (billDate < year.books_begin_date) blockers.push({ code: 'BEFORE_BOOKS_BEGIN', message: `Bill date is before books begin (${year.books_begin_date})` });
+      if (year.period_status === 'locked') blockers.push({ code: 'PERIOD_LOCKED', message: 'The period of this bill date is locked' });
+    }
+
+    // Quarter of the financial year the bill date falls in (Apr–Jun = Q1 for an April year).
+    const quarter = year
+      ? Math.floor(((Number(billDate.slice(0, 4)) - Number(year.start_date.slice(0, 4))) * 12 + Number(billDate.slice(5, 7)) - Number(year.start_date.slice(5, 7))) / 3) + 1
+      : null;
+    const gstActive = !!gst && gst.is_active && gst.effective_from <= billDate && (!gst.effective_to || gst.effective_to >= billDate);
+    const counter = counters[0] ?? null;
+
+    return {
+      bill_date: billDate,
+      location: { id: location.id, location_name: location.location_name, state_code: location.state_code, legal_entity_master_id: location.legal_entity_master_id },
+      financial_year: year
+        ? {
+            id: year.id,
+            fy_label: year.fy_label,
+            start_date: year.start_date,
+            end_date: year.end_date,
+            status: year.status,
+            quarter,
+            quarter_label: `Q${quarter}`,
+            period_no: year.period_no,
+            period_status: year.period_status,
+          }
+        : null,
+      bill_no: {
+        /** Shown with "(Draft)": the number is given only when the bill is saved, and may move on if another bill is saved first. */
+        next_purchase_entry_no: year ? await this.invoices.peekEntryNo(businessId, year.fy_label) : null,
+        reserved: false,
+      },
+      gst: gst
+        ? {
+            gst_registration_id: gst.id,
+            gstin: gst.gstin,
+            state_code: gst.state_code,
+            registration_type: gst.registration_type,
+            active: gstActive,
+            einvoice_enabled: gst.einvoice_enabled,
+            ewaybill_enabled: gst.ewaybill_enabled,
+          }
+        : null,
+      /** GST Suvidha Provider for GSTR-2B / e-invoice / e-way sync; configured: false until one is connected (sync shows as manual). */
+      gsp: { ...this.match.gstr2bProvider, last_synced_at: null },
+      purchaser: { principal: auth.principal, actor_id: auth.actorId, name: person?.name ?? null, roles: person?.roles ?? [] },
+      counter: counter
+        ? { counter_master_id: counter.id, counter_master_code: counter.counter_master_code, counter_name: counter.counter_name, counter_device_id: counter.counter_device_id, open_shift: counter.shift }
+        : null,
+      counters: counters.map((c) => ({ counter_master_id: c.id, counter_master_code: c.counter_master_code, counter_name: c.counter_name, has_open_shift: !!c.shift })),
+      badges: { held_bills: badges.held_bills, draft_bills: badges.drafts, itc_pending: badges.itc_pending },
+      can_post: blockers.length === 0,
+      blockers,
+    };
+  }
+
+  /**
+   * "Search a vendor or pick from frequent catalog": active suppliers ranked by posted bills in the last `days`
+   * (90 by default), with their last bill, spend and payment terms; suppliers with no recent bill are not listed.
+   */
+  async frequentSuppliers(businessId: string, q: FrequentSuppliersQueryDto) {
+    const rows = await this.sequelize.query<{ acc_cred_period: number | null; accounts_master_code: number } & Row>(
+      `SELECT a.id AS account_master_id, a.accounts_master_code, a.acc_name, a.acc_gstin, a.acc_mob, a.acc_city, a.acc_supplier_tier, a.acc_cred_period,
+              count(*)::int AS bills, sum(i.net_amount)::text AS billed_amount,
+              max(i.purchase_invoice_date) AS last_bill_date
+         FROM purchasemgmt.purchase_invoice_register i
+         JOIN accounts.accounts_master a ON a.business_id = i.business_id AND a.id = i.account_master_id
+        WHERE i.business_id = $1 AND i.status = 'posted' AND a.is_active
+          AND i.purchase_invoice_date >= (CURRENT_DATE - $2::int)
+          AND ($3::uuid IS NULL OR i.location_master_id = $3)
+        GROUP BY a.business_id, a.id
+        ORDER BY count(*) DESC, max(i.purchase_invoice_date) DESC, a.acc_name
+        LIMIT $4`,
+      { bind: [businessId, q.days ?? 90, q.location_master_id ?? null, q.limit ?? 8], type: QueryTypes.SELECT },
+    );
+
+    return rows.map((r) => ({
+      ...r,
+      vendor_code: `VEND-${String(r.accounts_master_code).padStart(5, '0')}`,
+      billed_amount: money(r.billed_amount as string),
+      payment_terms: { credit_days: r.acc_cred_period ?? 0, label: (r.acc_cred_period ?? 0) > 0 ? `Net ${r.acc_cred_period} Days` : 'Immediate' },
+    }));
+  }
 
   // ------------------------------------------------------------------ supplier panel
 
@@ -246,6 +429,24 @@ export class PurchaseEntryService {
         LIMIT $4`,
       { bind: [businessId, q.account_master_id ?? null, q.supplier_items_only ?? false, q.limit ?? 12], type: QueryTypes.SELECT },
     );
+  }
+
+  /**
+   * "Batch verified": date rules, batch / expiry required on tracked items, short-dated stock, and lots already on
+   * file with the same batch (their expiry, MRP, supplier and stock). Same checks as the bill preview, for one line.
+   */
+  async batchCheck(businessId: string, q: BatchCheckQueryDto) {
+    const [result] = await checkReceiptBatches(
+      this.sequelize,
+      businessId,
+      q.bill_date ?? todayIst(),
+      [{ item_master_id: q.item_master_id, batch_no: q.batch_no, mfg_date: q.mfg_date, expiry_date: q.expiry_date, item_child_mrp: q.item_child_mrp }],
+      q.location_master_id ?? null,
+    );
+
+    if (result.issues.some((i) => i.code === 'ITEM_NOT_FOUND')) throw new NotFoundException({ message: 'Item not found', details: { code: 'ITEM_NOT_FOUND' } });
+
+    return result;
   }
 
   // ------------------------------------------------------------------ import PO / GRN

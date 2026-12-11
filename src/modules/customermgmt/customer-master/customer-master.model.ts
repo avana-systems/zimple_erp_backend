@@ -48,6 +48,18 @@ export class CustomerMasterModel extends BusinessBaseModel<ICustomerMaster, ICus
   @Column({ type: DataType.CHAR(15), allowNull: true })
   declare customer_gstin: string | null;
 
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare customer_gstin_status: string | null;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare customer_gstin_taxpayer_type: string | null;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare customer_gstin_legal_name: string | null;
+
+  @Column({ type: DataType.DATE, allowNull: true })
+  declare customer_gstin_verified_at: Date | null;
+
   @Column({ type: DataType.DECIMAL(10, 7), allowNull: true })
   declare customer_glos_lat: string | null;
 

@@ -221,6 +221,41 @@ export class CustomerQueryDto {
   pageSize: number = 50;
 }
 
+/** "Place of Supply Rules": origin branch vs the customer's state (or the state from a GSTIN / UIN). */
+export class CustomerSupplyTypeQueryDto {
+  @ApiProperty({ format: 'uuid', description: 'Originating registration location' })
+  @IsUUID()
+  location_id!: string;
+
+  @ApiPropertyOptional({ example: '07', description: 'Customer state code; give this or customer_gstin' })
+  @ValidateIf((o: CustomerSupplyTypeQueryDto) => !o.customer_gstin || o.state_code !== undefined)
+  @Matches(/^\d{2}$/, { message: 'state_code (or customer_gstin) is required, as a 2-digit GST state code' })
+  state_code?: string;
+
+  @ApiPropertyOptional({ example: '07AAACS1429B1Z4', description: 'Takes the state from the GSTIN / UIN' })
+  @IsOptional()
+  @Transform(upper)
+  @Matches(GSTIN_OR_UIN, { message: 'customer_gstin must be a 15-character GSTIN or UIN' })
+  customer_gstin?: string;
+}
+
+export class CustomerAuditQueryDto {
+  @ApiPropertyOptional({ default: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page: number = 1;
+
+  @ApiPropertyOptional({ default: 50 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  pageSize: number = 50;
+}
+
 /** Ledger Statement period. Defaults: from = start of the current financial year (1 April), to = today. */
 export class CustomerStatementQueryDto {
   @ApiPropertyOptional({ example: '2026-04-01' }) @IsOptional() @IsDateString({ strict: true }) from?: string;

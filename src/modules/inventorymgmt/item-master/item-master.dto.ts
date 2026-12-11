@@ -157,6 +157,30 @@ export class CreateItemMasterDto {
   @MaxLength(30)
   item_shelf?: string;
 
+  @ApiPropertyOptional({ example: '14', description: 'PLU for loose items / weighing-scale labels (digits, unique; leading zeros dropped: scales pad PLUs)' })
+  @IsOptional()
+  @Matches(/^\d{1,6}$/)
+  @Transform(({ value }) => (typeof value === 'string' && /^\d+$/.test(value.trim()) ? String(Number(value.trim())) : value))
+  item_plu_code?: string;
+
+  @ApiPropertyOptional({ description: 'Show as a tile on the POS fast-pick panel' })
+  @IsOptional()
+  @IsBoolean()
+  item_is_quick_pick?: boolean;
+
+  @ApiPropertyOptional({ example: 'Produce', description: 'Fast-pick tab' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  item_quick_pick_group?: string;
+
+  @ApiPropertyOptional({ example: 10 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(9999)
+  item_quick_pick_sort?: number;
+
   @ApiPropertyOptional({ description: 'Marketing description (e-commerce sync, quotes, purchase orders)' })
   @IsOptional()
   @IsString()

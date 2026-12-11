@@ -78,6 +78,20 @@ export class ItemMasterModel extends BusinessBaseModel<IItemMaster, IItemMasterC
   @Column(DataType.STRING(30))
   declare item_shelf: string | null;
 
+  @Column(DataType.STRING(6))
+  declare item_plu_code: string | null;
+
+  @Default(false)
+  @Column({ type: DataType.BOOLEAN, allowNull: false })
+  declare item_is_quick_pick: boolean;
+
+  @Column(DataType.STRING(40))
+  declare item_quick_pick_group: string | null;
+
+  @Default(0)
+  @Column({ type: DataType.INTEGER, allowNull: false })
+  declare item_quick_pick_sort: number;
+
   @Column(DataType.TEXT)
   declare item_desc: string | null;
 

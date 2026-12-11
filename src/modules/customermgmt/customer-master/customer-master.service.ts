@@ -14,13 +14,28 @@ import { AccountsMasterService } from '../../accounts/accounts-master/accounts-m
 import { ExternalLookupService } from '../../external-lookup/external-lookup.service';
 import { CentralDataStateService } from '../../main/central-data-state/central-data-state.service';
 import { CustomerNotificationService } from '../customer-notification/customer-notification.service';
-import { CreateCustomerMasterDto, CustomerQueryDto, CustomerStatementQueryDto, QuickCustomerDto, UpdateCustomerMasterDto } from './customer-master.dto';
+import { LookupResult, TaxpayerDetails } from '../../external-lookup/external-lookup.interface';
+import { CustomerMasterAuditModel } from './customer-master-audit.model';
+import {
+  CreateCustomerMasterDto,
+  CustomerAuditQueryDto,
+  CustomerQueryDto,
+  CustomerStatementQueryDto,
+  CustomerSupplyTypeQueryDto,
+  QuickCustomerDto,
+  UpdateCustomerMasterDto,
+} from './customer-master.dto';
 import {
   CREDIT_PERIOD_PRESETS,
   CUSTOMER_TIERS,
   CUSTOMER_TYPES,
   CreditHealth,
+  CustomerAuditAction,
+  CustomerAuditChanges,
+  CustomerAuditEntry,
   CustomerGstinCheck,
+  CustomerGstinVerification,
+  CustomerSupplyType,
   CustomerStatement,
   CustomerSummary,
   StatementEntry,
@@ -33,6 +48,16 @@ type CustomerInput = Partial<CreateCustomerMasterDto> & { is_active?: boolean };
 
 const bad = (message: string, code: string, field?: string) => new BadRequestException({ message, details: { code, ...(field && { field }) } });
 
+/** Columns left out of the change history (bookkeeping, or changed only through their own ledgers). */
+const AUDIT_IGNORED = new Set(['business_id', 'id', 'created_at', 'updated_at', 'created_by', 'updated_by', 'version', 'customer_loyalty_points']);
+/** Decimal columns: '300000' and '300000.00' are the same value. */
+const AUDIT_DECIMALS = new Set(['customer_credit_limit', 'customer_glos_lat', 'customer_glos_lang']);
+
+type GstinCheckColumns = Pick<
+  ICustomerMaster,
+  'customer_gstin_status' | 'customer_gstin_taxpayer_type' | 'customer_gstin_legal_name' | 'customer_gstin_verified_at'
+>;
+
 /**
  * Customers (client CustomerMaster) for the Create & Edit Customer screen: directory search, quick add at the POS,
  * a credit ledger under Sundry Debtors for credit customers, and the live credit health snapshot.
@@ -41,6 +66,7 @@ const bad = (message: string, code: string, field?: string) => new BadRequestExc
 export class CustomerMasterService {
   constructor(
     @InjectModel(CustomerMasterModel) private readonly customers: typeof CustomerMasterModel,
+    @InjectModel(CustomerMasterAuditModel) private readonly audits: typeof CustomerMasterAuditModel,
     private readonly accounts: AccountsMasterService,
     private readonly states: CentralDataStateService,
     private readonly externalLookups: ExternalLookupService,
@@ -425,12 +451,16 @@ export class CustomerMasterService {
 
   // ---------- create / update ----------
 
-  create(auth: BusinessAuthUser, dto: CreateCustomerMasterDto) {
+  async create(auth: BusinessAuthUser, dto: CreateCustomerMasterDto) {
+    // The GST portal is called before the transaction, so a slow provider does not hold the business code lock.
+    const gstinCheck = await this.portalCheck(dto.customer_gstin, null);
+
     return this.sequelize.transaction(async (transaction) => {
       const values = await this.resolve(auth.businessId, dto, null, transaction);
       const customer = await this.customers.create(
         {
           ...values,
+          ...(values.customer_gstin ? gstinCheck : null),
           business_id: auth.businessId,
           customer_master_code: await nextBusinessCode(this.sequelize, transaction, 'customermgmt.customer_master', 'customer_master_code', auth.businessId),
           created_by: auth.actorId,
@@ -439,6 +469,7 @@ export class CustomerMasterService {
       );
 
       await this.syncCreditLedger(auth, customer, transaction);
+      await this.recordAudit(auth, customer, 'create', {}, transaction);
 
       return customer;
     });
@@ -454,8 +485,8 @@ export class CustomerMasterService {
 
     if (existing) return { ...existing.toJSON(), existing: true };
 
-    const created = await this.sequelize.transaction(async (transaction) =>
-      this.customers.create(
+    const created = await this.sequelize.transaction(async (transaction) => {
+      const customer = await this.customers.create(
         {
           ...(await this.resolve(auth.businessId, { customer_name: dto.customer_name, customer_phone: phone, customer_type: 'b2c_retail' }, null, transaction)),
           business_id: auth.businessId,
@@ -463,22 +494,214 @@ export class CustomerMasterService {
           created_by: auth.actorId,
         },
         { transaction },
-      ),
-    );
+      );
+
+      await this.recordAudit(auth, customer, 'quick_add', {}, transaction);
+
+      return customer;
+    });
 
     return { ...created.toJSON(), existing: false };
   }
 
-  update(auth: BusinessAuthUser, id: string, dto: UpdateCustomerMasterDto) {
+  async update(auth: BusinessAuthUser, id: string, dto: UpdateCustomerMasterDto) {
+    const saved = await this.get(auth.businessId, id);
+    const gstinCheck = await this.portalCheck(dto.customer_gstin, saved.customer_gstin);
+
     return this.sequelize.transaction(async (transaction) => {
       const customer = await this.get(auth.businessId, id, transaction);
+      const before = { ...customer.get() } as Record<string, unknown>;
       const values = await this.resolve(auth.businessId, dto, customer, transaction);
+      const gstinChanged = values.customer_gstin !== undefined && values.customer_gstin !== customer.customer_gstin;
+      // A new GSTIN takes the portal answer, or forgets the old GSTIN's check when it could not be checked.
+      const gstinColumns = gstinChanged ? (values.customer_gstin && gstinCheck) || this.emptyGstinCheck() : {};
 
-      await customer.update({ ...values, updated_by: auth.actorId }, { transaction });
+      await customer.update({ ...values, ...gstinColumns, updated_by: auth.actorId }, { transaction });
       await this.syncCreditLedger(auth, customer, transaction);
+      await this.recordAudit(auth, customer, 'update', before, transaction);
 
       return customer;
     });
+  }
+
+  // ---------- GSTIN portal check ----------
+
+  /**
+   * Portal answer for a GSTIN about to be saved, or null when it is unchanged, invalid (resolve reports that),
+   * or could not be checked (no provider connected, or the provider did not answer).
+   */
+  private async portalCheck(raw: string | undefined, saved: string | null): Promise<GstinCheckColumns | null> {
+    const parsed = raw ? parseGstinOrUin(raw) : null;
+
+    if (!parsed || parsed.id === saved) return null;
+
+    return this.toGstinColumns(await this.externalLookups.taxpayer(parsed.id));
+  }
+
+  private toGstinColumns(result: LookupResult<TaxpayerDetails>): GstinCheckColumns | null {
+    if (!result.configured || !result.details) return null;
+
+    return {
+      customer_gstin_status: result.details.status,
+      customer_gstin_taxpayer_type: result.details.taxpayer_type,
+      customer_gstin_legal_name: result.details.legal_name,
+      customer_gstin_verified_at: new Date(),
+    };
+  }
+
+  private emptyGstinCheck(): GstinCheckColumns {
+    return { customer_gstin_status: null, customer_gstin_taxpayer_type: null, customer_gstin_legal_name: null, customer_gstin_verified_at: null };
+  }
+
+  /**
+   * "GSTIN Verified & Active": checks the saved GSTIN / UIN on the GST portal again and stores the answer.
+   * Without a connected provider (or no answer) nothing changes and checked is false.
+   */
+  async verifyGstin(auth: BusinessAuthUser, id: string): Promise<CustomerGstinVerification> {
+    const saved = await this.get(auth.businessId, id);
+
+    if (!saved.customer_gstin) throw bad('The customer has no GSTIN / UIN', 'GSTIN_MISSING', 'customer_gstin');
+
+    const portal = await this.externalLookups.taxpayer(saved.customer_gstin);
+    const columns = this.toGstinColumns(portal);
+    const customer = !columns
+      ? saved
+      : await this.sequelize.transaction(async (transaction) => {
+          const row = await this.get(auth.businessId, id, transaction);
+          const before = { ...row.get() } as Record<string, unknown>;
+
+          // silent: a re-check is not an edit of the profile, so "last updated" stays as it was.
+          await row.update(columns, { transaction, silent: true });
+          await this.recordAudit(auth, row, 'gstin_verify', before, transaction);
+
+          return row;
+        });
+
+    return {
+      portal_configured: portal.configured,
+      provider: portal.provider,
+      checked: !!columns,
+      customer_gstin: customer.customer_gstin!,
+      customer_gstin_status: customer.customer_gstin_status,
+      customer_gstin_taxpayer_type: customer.customer_gstin_taxpayer_type,
+      customer_gstin_legal_name: customer.customer_gstin_legal_name,
+      customer_gstin_verified_at: customer.customer_gstin_verified_at,
+      is_active_taxpayer: customer.customer_gstin_status ? customer.customer_gstin_status.toLowerCase() === 'active' : null,
+      portal_details: portal.details,
+    };
+  }
+
+  // ---------- form helpers ----------
+
+  /** "Customer Code: Auto-generated" on a new form. A preview only: the code is assigned when the customer is saved. */
+  async nextCode(businessId: string): Promise<{ next_customer_master_code: number }> {
+    const [row] = await this.sequelize.query<{ next: number }>(
+      'SELECT COALESCE(MAX(customer_master_code), 0) + 1 AS next FROM customermgmt.customer_master WHERE business_id = $1',
+      { bind: [businessId], type: QueryTypes.SELECT },
+    );
+
+    return { next_customer_master_code: Number(row.next) };
+  }
+
+  /** "Place of Supply Rules": same state as the originating branch → CGST+SGST, otherwise IGST. */
+  async supplyType(businessId: string, q: CustomerSupplyTypeQueryDto): Promise<CustomerSupplyType> {
+    let stateCode = q.state_code;
+
+    if (q.customer_gstin) {
+      const parsed = parseGstinOrUin(q.customer_gstin);
+
+      if (!parsed) throw bad('Invalid GSTIN / UIN (format or check digit)', 'GSTIN_INVALID', 'customer_gstin');
+      if (stateCode && stateCode !== parsed.stateCode) throw bad('State differs from the GSTIN / UIN state code', 'GSTIN_STATE_MISMATCH', 'state_code');
+      stateCode = parsed.stateCode;
+    }
+
+    const [[location], state] = await Promise.all([
+      this.sequelize.query<{ state_code: string | null }>('SELECT state_code FROM mastercreations.location_master WHERE business_id = $1 AND id = $2', {
+        bind: [businessId, q.location_id],
+        type: QueryTypes.SELECT,
+      }),
+      this.states.findByCode(stateCode!),
+    ]);
+
+    if (!location) throw new NotFoundException({ message: 'Location not found', details: { code: 'LOCATION_NOT_FOUND', field: 'location_id' } });
+    if (!location.state_code) throw bad('The location has no state set', 'LOCATION_STATE_MISSING', 'location_id');
+    if (!state) throw bad('Unknown GST state code', 'STATE_UNKNOWN', 'state_code');
+
+    const intra = location.state_code === stateCode;
+
+    return {
+      origin_location_id: q.location_id,
+      origin_state_code: location.state_code,
+      place_of_supply_state_code: stateCode!,
+      place_of_supply_state_name: state.state_name ?? null,
+      supply_type: intra ? 'intra_state' : 'inter_state',
+      tax_split: intra ? 'CGST+SGST' : 'IGST',
+      label: intra ? 'Intra-State CGST+SGST' : 'Inter-State IGST',
+    };
+  }
+
+  // ---------- audit ----------
+
+  /** "View / Audit": the customer's change history, newest first. */
+  async auditTrail(businessId: string, id: string, q: CustomerAuditQueryDto) {
+    await this.get(businessId, id);
+
+    const page = await sqlPage<Omit<CustomerAuditEntry, 'created_by_name' | 'changed_fields'>>(
+      this.sequelize,
+      `SELECT a.id, a.action, a.customer_version, a.changes, a.created_at, a.created_by
+         FROM customermgmt.customer_master_audit a
+        WHERE a.business_id = $1 AND a.customer_master_id = $2`,
+      [businessId, id],
+      'a.created_at DESC, a.customer_version DESC NULLS LAST',
+      q.page,
+      q.pageSize,
+    );
+    const names = await this.actorNames(businessId, page.data.map((r) => r.created_by));
+
+    return {
+      ...page,
+      data: page.data.map(
+        (r): CustomerAuditEntry => ({ ...r, changed_fields: Object.keys(r.changes ?? {}), created_by_name: names.get(r.created_by ?? '') ?? null }),
+      ),
+    };
+  }
+
+  /** Writes one history row with the fields that differ from `before` ({} for a new customer); an update that changed nothing is not recorded. */
+  private async recordAudit(
+    auth: BusinessAuthUser,
+    customer: CustomerMasterModel,
+    action: CustomerAuditAction,
+    before: Record<string, unknown>,
+    transaction: Transaction,
+  ): Promise<void> {
+    const after = customer.get() as unknown as Record<string, unknown>;
+    const changes: CustomerAuditChanges = {};
+    const norm = (v: unknown) => (v instanceof Date ? v.toISOString() : v === undefined ? null : v);
+
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (AUDIT_IGNORED.has(key)) continue;
+
+      const from = norm(before[key]);
+      const to = norm(after[key]);
+      const same =
+        AUDIT_DECIMALS.has(key) && from !== null && to !== null ? new Decimal(from as string).eq(to as string) : JSON.stringify(from) === JSON.stringify(to);
+
+      if (!same) changes[key] = { from, to };
+    }
+
+    if (action === 'update' && !Object.keys(changes).length) return;
+
+    await this.audits.create(
+      {
+        business_id: auth.businessId,
+        customer_master_id: customer.id,
+        action,
+        customer_version: customer.version ?? null,
+        changes,
+        created_by: auth.actorId,
+      },
+      { transaction },
+    );
   }
 
   /**

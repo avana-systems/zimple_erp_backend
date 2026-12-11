@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsIn, IsNotEmpty, IsNumberString, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
+import { IsBoolean, IsIn, IsNotEmpty, IsNumberString, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 
@@ -12,8 +12,8 @@ export class CreateModeOfPaymentDto {
   @MaxLength(120)
   mop_name!: string;
 
-  @ApiProperty({enum: ['cash', 'card', 'upi', 'wallet', 'bank', 'credit_note', 'credit', 'other']})
-  @IsIn(['cash', 'card', 'upi', 'wallet', 'bank', 'credit_note', 'credit', 'other'])
+  @ApiProperty({enum: ['cash', 'card', 'upi', 'wallet', 'bank', 'credit_note', 'credit', 'loyalty_points', 'other']})
+  @IsIn(['cash', 'card', 'upi', 'wallet', 'bank', 'credit_note', 'credit', 'loyalty_points', 'other'])
   mop_type!: string;
 
   @ApiPropertyOptional({description: 'Ledger account the money lands in'})
@@ -30,6 +30,17 @@ export class CreateModeOfPaymentDto {
   @IsOptional()
   @IsUUID()
   mop_commission_ledger_id?: string;
+
+  @ApiPropertyOptional({ example: 'store@okhdfcbank', description: 'UPI ID for the dynamic QR at the POS (upi type)' })
+  @IsOptional()
+  @Matches(/^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z][a-zA-Z0-9.\-]{1,64}$/)
+  mop_upi_vpa?: string;
+
+  @ApiPropertyOptional({ example: 'LoKa Mart CP' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  mop_upi_payee_name?: string;
 }
 
 export class UpdateModeOfPaymentDto extends PartialType(CreateModeOfPaymentDto) {

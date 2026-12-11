@@ -135,6 +135,51 @@ export class SalesRegisterModel extends BusinessBaseModel<ISalesRegister, ISales
   @Column({ type: DataType.TEXT, allowNull: true })
   declare comments: string | null;
 
+  @Column({ type: DataType.STRING(2), allowNull: true })
+  declare customer_state_code: string | null;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare billing_address: string | null;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare shipping_address: string | null;
+
+  @Default('0')
+  @Column({ type: DataType.DECIMAL(18, 2), allowNull: false })
+  declare scheme_discount_total: string;
+
+  @Default('0')
+  @Column({ type: DataType.DECIMAL(18, 2), allowNull: false })
+  declare coupon_discount: string;
+
+  @Column({ type: DataType.UUID, allowNull: true })
+  declare sales_coupon_id: string | null;
+
+  @Column({ type: DataType.STRING(30), allowNull: true })
+  declare coupon_code: string | null;
+
+  @Default('not_applicable')
+  @Column({ type: DataType.STRING(20), allowNull: false })
+  declare einvoice_status: string;
+
+  @Column({ type: DataType.STRING(64), allowNull: true })
+  declare irn: string | null;
+
+  @Column({ type: DataType.STRING(20), allowNull: true })
+  declare irn_ack_no: string | null;
+
+  @Column({ type: DataType.DATE, allowNull: true })
+  declare irn_ack_date: Date | null;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare signed_qr_code: string | null;
+
+  @Column({ type: DataType.STRING(20), allowNull: true })
+  declare eway_bill_no: string | null;
+
+  @Column({ type: DataType.DATE, allowNull: true })
+  declare eway_bill_date: Date | null;
+
   @Column({ type: DataType.TEXT, allowNull: true })
   declare status: string;
 
@@ -221,6 +266,20 @@ export class SalesRegisterDetailsModel extends BusinessLineModel<ISalesRegisterD
 
   @Column({ type: DataType.UUID, allowNull: true })
   declare source_line_id: string | null;
+
+  @Default('0')
+  @Column({ type: DataType.DECIMAL(18, 2), allowNull: false })
+  declare scheme_discount_amount: string;
+
+  @Column({ type: DataType.UUID, allowNull: true })
+  declare sales_scheme_id: string | null;
+
+  @Column({ type: DataType.STRING(60), allowNull: true })
+  declare scheme_label: string | null;
+
+  @Default('0')
+  @Column({ type: DataType.DECIMAL(18, 2), allowNull: false })
+  declare bill_discount_amount: string;
 }
 
 /** salesmgmt.sales_register_mop — payments against a bill, incl. split and later collections (client SalesRegisterMOP). */

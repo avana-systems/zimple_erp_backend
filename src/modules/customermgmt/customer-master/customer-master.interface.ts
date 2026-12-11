@@ -50,6 +50,11 @@ export interface ICustomerMaster {
   customer_pincode: string | null;
   customer_state_code: string | null;
   customer_gstin: string | null;
+  /** Last GST portal check (null when never checked, or the GSTIN changed and could not be checked). */
+  customer_gstin_status: string | null;
+  customer_gstin_taxpayer_type: string | null;
+  customer_gstin_legal_name: string | null;
+  customer_gstin_verified_at: Date | null;
   customer_glos_lat: string | null;
   customer_glos_lang: string | null;
   customer_email: string | null;
@@ -73,6 +78,66 @@ export interface ICustomerMaster {
 }
 
 export type ICustomerMasterCreation = Partial<ICustomerMaster> & Pick<ICustomerMaster, 'business_id'>;
+
+export const CUSTOMER_AUDIT_ACTIONS = ['create', 'quick_add', 'update', 'gstin_verify'] as const;
+export type CustomerAuditAction = (typeof CUSTOMER_AUDIT_ACTIONS)[number];
+export type CustomerAuditChanges = Record<string, { from: unknown; to: unknown }>;
+
+/** customermgmt.customer_master_audit row. */
+export interface ICustomerMasterAudit {
+  business_id: string;
+  id: string;
+  customer_master_id: string;
+  action: CustomerAuditAction;
+  customer_version: number | null;
+  changes: CustomerAuditChanges;
+  created_at: Date;
+  updated_at: Date;
+  created_by: string | null;
+  updated_by: string | null;
+}
+
+export type ICustomerMasterAuditCreation = Pick<ICustomerMasterAudit, 'business_id' | 'customer_master_id' | 'action' | 'changes'> &
+  Partial<ICustomerMasterAudit>;
+
+/** GET /customer-masters/:id/audit entry. */
+export interface CustomerAuditEntry {
+  id: string;
+  action: CustomerAuditAction;
+  customer_version: number | null;
+  changes: CustomerAuditChanges;
+  changed_fields: string[];
+  created_at: Date;
+  created_by: string | null;
+  created_by_name: string | null;
+}
+
+/** GET /customer-masters/supply-type: "Place of Supply Rules (POS/E-Way)". */
+export interface CustomerSupplyType {
+  origin_location_id: string;
+  origin_state_code: string | null;
+  place_of_supply_state_code: string;
+  place_of_supply_state_name: string | null;
+  supply_type: 'intra_state' | 'inter_state';
+  tax_split: 'CGST+SGST' | 'IGST';
+  label: string;
+}
+
+/** POST /customer-masters/:id/gstin/verify */
+export interface CustomerGstinVerification {
+  portal_configured: boolean;
+  provider: string;
+  /** false when the portal is not connected or did not answer; the saved check is then left as it was. */
+  checked: boolean;
+  customer_gstin: string;
+  customer_gstin_status: string | null;
+  customer_gstin_taxpayer_type: string | null;
+  customer_gstin_legal_name: string | null;
+  customer_gstin_verified_at: Date | null;
+  /** true when the portal says Active. */
+  is_active_taxpayer: boolean | null;
+  portal_details: TaxpayerDetails | null;
+}
 
 /** Directory tab counts (active customers). */
 export interface CustomerSummary {

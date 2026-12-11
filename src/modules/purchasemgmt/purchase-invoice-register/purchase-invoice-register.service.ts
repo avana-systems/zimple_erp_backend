@@ -3,7 +3,7 @@ import { InjectModel } from '@nestjs/sequelize';
 import { QueryTypes, Transaction } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
-import { nextDocNo } from '../../../common/utils/doc-number.util';
+import { nextSeriesNo, peekSeriesNo } from '../../../common/utils/doc-number.util';
 import { todayIst } from '../../../common/utils/document-status.util';
 import { D, money } from '../../../common/utils/money.util';
 import { AccountsMasterService } from '../../accounts/accounts-master/accounts-master.service';
@@ -26,6 +26,12 @@ import { MatchLine, PurchaseMatchService } from './purchase-match.service';
 
 type Row = Record<string, unknown>;
 
+/** Name of an owner or employee whose id is bind parameter `param` (created_by / posted_by hold either; $1 is the business). */
+const actorNameSql = (param: string) => `SELECT trim(n.first_name || ' ' || coalesce(n.last_name, '')) FROM (
+    SELECT first_name, last_name FROM mastercreations.owner_master WHERE id = ${param}
+    UNION ALL
+    SELECT first_name, last_name FROM mastercreations.employee_master WHERE business_id = $1 AND id = ${param}) n LIMIT 1`;
+
 /** Header fields of the entry screen copied from the request as they are (null when not sent). */
 const PASS_THROUGH = [
   'mode_of_payment_id',
@@ -36,6 +42,7 @@ const PASS_THROUGH = [
   'supplier_irn',
   'supplier_ack_no',
   'transporter_name',
+  'counter_master_id',
 ] as const;
 
 /**
@@ -119,6 +126,16 @@ export class PurchaseInvoiceRegisterService extends PurchaseDocumentService<Purc
     }
     if (header.eway_bill_date && (header.eway_bill_date as string) > [todayIst(), ctx.docDate].sort()[1]) this.fail('E-way bill date cannot be in the future', 'INVALID_EWAY_BILL_DATE');
     if (header.eway_bill_date && !header.eway_bill_no) this.fail('eway_bill_no is required with eway_bill_date', 'EWAY_BILL_NO_REQUIRED');
+    if (header.counter_master_id) {
+      const [counter] = await this.sequelize.query<{ is_active: boolean; location_master_id: string }>(
+        'SELECT is_active, location_master_id FROM salesmgmt.counter_master WHERE business_id = $1 AND id = $2',
+        { bind: [ctx.auth.businessId, header.counter_master_id], type: QueryTypes.SELECT, transaction: ctx.transaction },
+      );
+
+      if (!counter) this.fail('Counter not found', 'COUNTER_NOT_FOUND');
+      if (!counter.is_active) this.fail('Counter is inactive', 'INACTIVE_REFERENCE');
+      if (counter.location_master_id !== ctx.location.id) this.fail('Counter belongs to another location', 'COUNTER_LOCATION_MISMATCH');
+    }
     if (header.mode_of_payment_id) {
       const [mop] = await this.sequelize.query<{ is_active: boolean }>('SELECT is_active FROM accounts.mode_of_payment WHERE business_id = $1 AND id = $2', {
         bind: [ctx.auth.businessId, header.mode_of_payment_id],
@@ -167,16 +184,17 @@ export class PurchaseInvoiceRegisterService extends PurchaseDocumentService<Purc
       : [null];
 
     if (!current?.purchase_entry_no || current.financial_year_id !== ctx.year.id) {
-      header.purchase_entry_no = await nextDocNo(
-        this.sequelize,
-        ctx.transaction,
-        'purchasemgmt.purchase_invoice_register',
-        ctx.auth.businessId,
-        ctx.year.id,
-        PURCHASE_ENTRY_NO_PREFIX,
-        ctx.year.fy_label,
-      );
+      header.purchase_entry_no = await nextSeriesNo(this.sequelize, ctx.transaction, this.entryNoSeries(ctx.auth.businessId, ctx.year.fy_label));
     }
+  }
+
+  private entryNoSeries(businessId: string, fyLabel: string) {
+    return { table: 'purchasemgmt.purchase_invoice_register' as const, column: 'purchase_entry_no', businessId, prefix: PURCHASE_ENTRY_NO_PREFIX, fyLabel };
+  }
+
+  /** Number the next new bill of the year will get, not reserved ("BILL NO: PINV/24-25/0895 (Draft)"). */
+  peekEntryNo(businessId: string, fyLabel: string) {
+    return peekSeriesNo(this.sequelize, this.entryNoSeries(businessId, fyLabel));
   }
 
   protected async afterSave(ctx: PurchaseBuildContext, _header: PurchaseInvoiceRegisterModel, dto: Row) {
@@ -243,7 +261,15 @@ export class PurchaseInvoiceRegisterService extends PurchaseDocumentService<Purc
           )
         : [null];
 
+    const [people] = await this.sequelize.query<{ counter_name: string | null; created_by_name: string | null; posted_by_name: string | null }>(
+      `SELECT (SELECT counter_name FROM salesmgmt.counter_master WHERE business_id = $1 AND id = $2::uuid) AS counter_name,
+              (${actorNameSql('$3::uuid')}) AS created_by_name,
+              (${actorNameSql('$4::uuid')}) AS posted_by_name`,
+      { bind: [header.business_id, header.counter_master_id, header.created_by ?? null, header.posted_by ?? null], type: QueryTypes.SELECT },
+    );
+
     return {
+      ...people,
       three_way_match: threeWay,
       settlement: settlement
         ? { paid: money(settlement.paid), returned: money(settlement.returned), outstanding: money(D(header.net_amount).minus(settlement.paid).minus(settlement.returned)) }

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { CurrentUser, RequirePermission } from '../../../common/auth/decorators';
@@ -11,6 +11,7 @@ import {
   ProductSearchQueryDto,
   SyncSalesBillsDto,
   SyncStatusQueryDto,
+  UpdateEinvoiceDto,
   UpdateStatusControlDto,
 } from './sales-register.dto';
 import { SalesRegisterService } from './sales-register.service';
@@ -60,6 +61,23 @@ export class SalesRegisterController {
   @ApiOperation({ summary: 'Bill at the POS (posted at once): lots picked FEFO, split payments, credit, credit notes' })
   create(@CurrentUser() user: BusinessAuthUser, @Body() dto: CreateSalesBillDto) {
     return this.bills.create(user, dto);
+  }
+
+  @Post('pos/bills/preview')
+  @HttpCode(200)
+  @RequirePermission('salesmgmt.bill.create')
+  @ApiOperation({
+    summary: 'Live cart (nothing saved): lines with lots, schemes, coupon, bill discount before GST, GST slab split, rounding, savings, tender / change, blockers',
+  })
+  preview(@CurrentUser() user: BusinessAuthUser, @Body() dto: CreateSalesBillDto) {
+    return this.bills.preview(user, dto);
+  }
+
+  @Put('sales-registers/:id/einvoice')
+  @RequirePermission('salesmgmt.einvoice.manage')
+  @ApiOperation({ summary: 'Record IRN / ack / signed QR and e-way bill for a B2B bill (until a GSP is connected)' })
+  einvoice(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateEinvoiceDto) {
+    return this.bills.updateEinvoice(user, id, dto);
   }
 
   @Post('sales-registers/sync')
