@@ -81,6 +81,8 @@ interface PricedBill {
   totals: SalesTotals;
   schemeDiscountTotal: string;
   promotions: Promotion[];
+  /** Units given free per line index ("Free Promotional Qty"). */
+  freeQty: Map<number, string>;
   coupon: { id: string; coupon_code: string; amount: string } | null;
   /** Preview only: what would stop the save (no open shift, coupon not valid…). */
   blockers: { code: string; message: string }[];
@@ -311,6 +313,7 @@ export class SalesRegisterService {
       const blockers = [...p.blockers];
       let tendered = new Decimal(0);
       let change = new Decimal(0);
+      let loyaltyPaid = new Decimal(0);
 
       if (dto.payments?.length) {
         try {
@@ -318,6 +321,7 @@ export class SalesRegisterService {
 
           tendered = plan.paid;
           change = plan.change;
+          loyaltyPaid = D(plan.loyalty?.amount ?? 0);
         } catch (error) {
           const e = error as { message?: string; response?: { details?: { code?: string } } };
 
@@ -327,6 +331,10 @@ export class SalesRegisterService {
 
       const paid = Decimal.min(tendered, total);
       const balance = total.minus(paid);
+      // "Customer … to credit loyalty points": balance and what this bill would earn (same rule as on save).
+      const loyalty = p.customer ? await this.loyalty.estimateEarn(auth.businessId, p.customer.id, p.date, total.minus(loyaltyPaid), transaction) : null;
+      const freeTotal = [...p.freeQty.values()].reduce((acc, q) => acc.plus(q), new Decimal(0));
+      const unitTotal = p.built.reduce((acc, b) => acc.plus(b.row.item_qty as string), new Decimal(0));
 
       if (dto.payments?.length && balance.gt(0)) {
         if (!p.customer) blockers.push({ code: 'PAYMENT_SHORT', message: `Payment is short by ${money(balance)}; select a credit customer` });
@@ -358,7 +366,7 @@ export class SalesRegisterService {
         place_of_supply: p.interState ? p.buyerState : p.location.state_code,
         is_inter_state: p.interState,
         price_includes_tax: p.settings.price_includes_tax,
-        lines: p.built.map((b) => {
+        lines: p.built.map((b, i) => {
           const f = p.factOf.get(b.row.item_master_id as string);
           const lot = b.row.item_child_barcode_id ? p.lotOf.get(b.row.item_child_barcode_id as string) : undefined;
 
@@ -370,6 +378,7 @@ export class SalesRegisterService {
             item_unit_name: f?.item_unit_name ?? null,
             batch_no: lot?.batch_no ?? null,
             expiry_date: lot?.expiry_date ?? null,
+            free_qty: qty(p.freeQty.get(i) ?? 0),
           };
         }),
         totals: { ...p.totals, scheme_discount_total: p.schemeDiscountTotal, coupon_discount: p.coupon?.amount ?? '0.00', savings: money(D(p.totals.discount_total).plus(p.totals.other_discounts)) },
@@ -385,7 +394,13 @@ export class SalesRegisterService {
         promotions: p.promotions,
         coupon: p.coupon,
         item_count: p.built.length,
-        unit_count: qty(p.built.reduce((acc, b) => acc.plus(b.row.item_qty as string), new Decimal(0))),
+        unit_count: qty(unitTotal),
+        /** "Free Promotional Qty" / "Total Billed Units": free units are inside unit_count. */
+        free_qty: qty(freeTotal),
+        billed_qty: qty(unitTotal.minus(freeTotal)),
+        loyalty: loyalty
+          ? { enabled: true, balance_points: loyalty.balance, earn_points: loyalty.points, birthday_bonus: loyalty.birthday, multiplier: loyalty.multiplier }
+          : { enabled: false, balance_points: null, earn_points: 0, birthday_bonus: false, multiplier: '1' },
         tender: { tendered: money(tendered), paid: money(paid), balance_due: money(balance), change_due: money(change) },
         can_save: blockers.length === 0,
         blockers,
@@ -723,6 +738,7 @@ export class SalesRegisterService {
 
     // 1. Automatic item schemes ("Buy 2 @ ₹50").
     const promotions: Promotion[] = [];
+    const freeQty = new Map<number, string>();
     const rules: SchemeRule[] =
       dto.apply_schemes === false ? [] : await this.schemes.liveRules(auth.businessId, location.id, pricingMoment(dto.offline_created_at), customer?.customer_tier ?? null, transaction);
 
@@ -731,6 +747,7 @@ export class SalesRegisterService {
 
       b.tax = addLineDiscount(b.row as PricedRow, d.amount, inclusive, interState);
       Object.assign(b.row, { scheme_discount_amount: d.amount, sales_scheme_id: d.scheme_id, scheme_label: d.label });
+      if (D(d.free_qty).gt(0)) freeQty.set(d.index, d.free_qty);
 
       const promo = promotions.find((p) => p.sales_scheme_id === d.scheme_id);
 
@@ -838,6 +855,7 @@ export class SalesRegisterService {
       totals,
       schemeDiscountTotal: money(built.reduce((acc, b) => acc.plus(b.row.scheme_discount_amount as string), new Decimal(0))),
       promotions,
+      freeQty,
       coupon,
       blockers,
       factOf,

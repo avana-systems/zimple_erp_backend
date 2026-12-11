@@ -472,7 +472,7 @@ export class ItemMasterService {
   async generateBarcode(auth: BusinessAuthUser, id: string, dto: GenerateBarcodeDto) {
     await this.sequelize.transaction(async (transaction) => {
       await this.get(auth.businessId, id, transaction);
-      // Locks the business row, so two generations cannot pick the same serial.
+      // Locks item_barcode numbering for the business, so two generations cannot pick the same serial.
       const barcodeCode = await nextBusinessCode(this.sequelize, transaction, 'inventorymgmt.item_barcode', 'item_barcode_code', auth.businessId);
       const [{ last }] = await this.sequelize.query<{ last: string | null }>(
         `SELECT max(substring(item_barcode FROM 2 FOR 11)) AS last FROM inventorymgmt.item_barcode WHERE business_id = $1 AND item_barcode ~ '^2[0-9]{12}$'`,

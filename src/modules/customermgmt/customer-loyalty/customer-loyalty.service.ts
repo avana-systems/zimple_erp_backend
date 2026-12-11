@@ -157,31 +157,42 @@ export class CustomerLoyaltyService {
     bill: { id: string; customerId: string | null; businessDate: string; eligibleAmount: Decimal },
     transaction: Transaction,
   ) {
-    if (!bill.customerId || bill.eligibleAmount.lte(0)) return null;
+    if (!bill.customerId) return null;
 
-    const settings = await this.settings(auth.businessId, transaction);
+    const estimate = await this.estimateEarn(auth.businessId, bill.customerId, bill.businessDate, bill.eligibleAmount, transaction);
 
-    if (!settings.is_enabled || new Decimal(settings.points_per_100).lte(0)) return null;
-
-    const customer = await this.customer(auth.businessId, bill.customerId, transaction);
-    const birthday = !!customer.birthdate && customer.birthdate.slice(5) === bill.businessDate.slice(5);
-    const multiplier = birthday ? new Decimal(settings.birthday_multiplier) : new Decimal(1);
-    const points = bill.eligibleAmount.div(100).times(settings.points_per_100).times(multiplier).floor().toNumber();
-
-    if (points <= 0) return null;
+    if (!estimate || estimate.points <= 0) return null;
 
     return this.post(
       auth,
       {
         customerId: bill.customerId,
         entryType: 'earn',
-        points,
+        points: estimate.points,
         amount: bill.eligibleAmount,
         salesRegisterId: bill.id,
-        note: birthday ? `Birthday ×${multiplier.toString()}` : null,
+        note: estimate.birthday ? `Birthday ×${estimate.multiplier}` : null,
       },
       transaction,
     );
+  }
+
+  /**
+   * Points a bill would earn, without writing (the same rule earnForBill posts): POS preview shows the customer's
+   * balance and "+N pts on this bill". null when loyalty is off.
+   */
+  async estimateEarn(businessId: string, customerId: string, businessDate: string, eligibleAmount: Decimal, transaction?: Transaction) {
+    const settings = await this.settings(businessId, transaction);
+
+    if (!settings.is_enabled) return null;
+
+    const customer = await this.customer(businessId, customerId, transaction);
+    const birthday = !!customer.birthdate && customer.birthdate.slice(5) === businessDate.slice(5);
+    const multiplier = birthday ? new Decimal(settings.birthday_multiplier) : new Decimal(1);
+    const points =
+      eligibleAmount.lte(0) || new Decimal(settings.points_per_100).lte(0) ? 0 : eligibleAmount.div(100).times(settings.points_per_100).times(multiplier).floor().toNumber();
+
+    return { balance: Number(customer.points ?? 0), points: Math.max(points, 0), birthday, multiplier: multiplier.toString() };
   }
 
   /** Bill voided: give back redeemed points and take back earned ones (only as many as are left). */

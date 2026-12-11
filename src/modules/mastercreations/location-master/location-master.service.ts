@@ -124,7 +124,7 @@ export class LocationMasterService implements OnModuleInit {
 
     if (!stateCode) throw new BadRequestException({ message: 'state_code is required without a GSTIN', details: { code: 'STATE_REQUIRED' } });
 
-    await this.states.assertExists(stateCode);
+    await this.states.assertExists(stateCode, transaction);
 
     return stateCode;
   }

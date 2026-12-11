@@ -31,26 +31,29 @@ export class JwtAuthGuard implements CanActivate {
 
     if (scheme !== 'Bearer' || !token) throw unauthorized;
 
-    let user: AuthUser;
+    let payload: Awaited<ReturnType<OwnerSessionService['verifyAccessToken']>>;
 
     try {
-      const payload = await this.ownerSessions.verifyAccessToken(token);
-      const isEmployee = payload.prn === 'employee';
-      const store = isEmployee ? this.employeeSessions : this.ownerSessions;
-
-      if (!(await store.isSessionActive(payload.sid, payload.sub))) throw unauthorized;
-
-      user = {
-        principal: isEmployee ? 'employee' : 'owner',
-        ownerId: isEmployee ? null : payload.sub,
-        employeeId: isEmployee ? payload.sub : null,
-        actorId: payload.sub,
-        sessionId: payload.sid,
-        businessId: payload.bid ?? null,
-      };
+      payload = await this.ownerSessions.verifyAccessToken(token);
     } catch {
       throw unauthorized;
     }
+
+    const isEmployee = payload.prn === 'employee';
+    const store = isEmployee ? this.employeeSessions : this.ownerSessions;
+
+    // Outside the try on purpose: a database error here is not "logged out". It must reach the exception filter
+    // (503 / 500) so the POS retries instead of dropping the cashier to the login screen mid-bill.
+    if (!(await store.isSessionActive(payload.sid, payload.sub))) throw unauthorized;
+
+    const user: AuthUser = {
+      principal: isEmployee ? 'employee' : 'owner',
+      ownerId: isEmployee ? null : payload.sub,
+      employeeId: isEmployee ? payload.sub : null,
+      actorId: payload.sub,
+      sessionId: payload.sid,
+      businessId: payload.bid ?? null,
+    };
 
     if (user.principal === 'employee' && !this.reflector.getAllAndOverride<boolean>(EMPLOYEE_ALLOWED_KEY, targets)) {
       throw new ForbiddenException({ message: 'Only the business owner can do this', details: { code: 'OWNER_ONLY' } });

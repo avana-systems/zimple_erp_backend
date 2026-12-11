@@ -33,7 +33,7 @@ export class PosController {
 
   @Get('customers/lookup')
   @RequirePermission('customermgmt.customer.view')
-  @ApiOperation({ summary: 'Customer by mobile: tier, loyalty points + value, Khata outstanding / available, GSTIN, address' })
+  @ApiOperation({ summary: 'Customer by mobile (exact) or name / code / GSTIN [F3]: tier, loyalty points + value, Khata outstanding / available, GSTIN, address' })
   customerLookup(@CurrentUser() user: BusinessAuthUser, @Query() query: PosCustomerLookupQueryDto) {
     return this.pos.customerLookup(user.businessId, query);
   }

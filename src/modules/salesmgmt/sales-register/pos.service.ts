@@ -17,7 +17,7 @@ type Row = Record<string, unknown>;
 
 /**
  * Reads behind the POS Counter screen that are not a bill: the header / status bar context, the fast-pick panel,
- * scan resolution with scheme hints, customer lookup by mobile, and the UPI QR payload.
+ * scan resolution with scheme hints, customer lookup by mobile / name, and the UPI QR payload.
  */
 @Injectable()
 export class PosService {
@@ -274,14 +274,23 @@ export class PosService {
   }
 
   /**
-   * "Mobile Number" box: customers on that number (phone or WhatsApp) with tier, loyalty points and their value,
-   * Khata (credit) status and outstanding, GSTIN and address, last visit. found: false = offer quick add.
+   * "Search Customer by Mobile / Name [F3]": customers on a mobile number (phone or WhatsApp, exact), or by part of
+   * the name, customer code or GSTIN; each with tier, loyalty points and their value, Khata (credit) status and
+   * outstanding, GSTIN and address, last visit. found: false = offer "+ Add New Customer" (POST /customer-masters/quick).
    */
   async customerLookup(businessId: string, q: PosCustomerLookupQueryDto) {
-    const phone = toE164(q.phone);
+    const raw = (q.phone ?? q.q ?? '').trim();
 
-    if (!phone) throw new BadRequestException({ message: `${q.phone} is not a valid mobile number`, details: { code: 'INVALID_PHONE' } });
+    if (!raw) throw new BadRequestException({ message: 'Give phone or q', details: { code: 'SEARCH_REQUIRED' } });
 
+    // A value that is a phone number is matched exactly; anything else (or q that is not a number) is a text search.
+    const phone = /^[+\d][\d\s()-]{5,}$/.test(raw) ? toE164(raw) : null;
+
+    if (q.phone && !phone) throw new BadRequestException({ message: `${q.phone} is not a valid mobile number`, details: { code: 'INVALID_PHONE' } });
+    // Numeric customer codes are searched at any length ("7"); names need 2 characters.
+    if (!phone && raw.length < 2 && !/^\d$/.test(raw)) throw new BadRequestException({ message: 'Type at least 2 characters', details: { code: 'SEARCH_TOO_SHORT' } });
+
+    const code = /^\d{1,9}$/.test(raw) ? Number(raw) : null;
     const rows = await this.sequelize.query<Row & { customer_loyalty_points: string | number | null }>(
       `SELECT c.id AS customer_master_id, c.customer_master_code, c.customer_name, c.customer_phone, c.customer_whatsapp, c.customer_email, c.customer_type, c.customer_tier,
               c.customer_loyalty_points, c.customer_gstin, c.customer_state_code, c.customer_add1, c.customer_add2, c.customer_city, c.customer_pincode,
@@ -291,9 +300,12 @@ export class PosService {
          LEFT JOIN LATERAL (SELECT sum(balance_due) FILTER (WHERE status = 'posted') AS outstanding, max(sale_date_time) AS last_bill_at,
                                    count(*) FILTER (WHERE status = 'posted')::int AS bills
                               FROM salesmgmt.sales_register r WHERE r.business_id = c.business_id AND r.customer_master_id = c.id) s ON true
-        WHERE c.business_id = $1 AND c.is_active AND (c.customer_phone = $2 OR c.customer_whatsapp = $2)
-        ORDER BY (c.customer_phone = $2) DESC, s.last_bill_at DESC NULLS LAST`,
-      { bind: [businessId, phone], type: QueryTypes.SELECT },
+        WHERE c.business_id = $1 AND c.is_active
+          AND CASE WHEN $2::text IS NOT NULL THEN (c.customer_phone = $2 OR c.customer_whatsapp = $2)
+                   ELSE (c.customer_name ILIKE $3 OR c.customer_gstin = upper($4) OR c.customer_master_code = $5) END
+        ORDER BY (c.customer_phone IS NOT DISTINCT FROM $2) DESC, (c.customer_master_code IS NOT DISTINCT FROM $5) DESC, s.last_bill_at DESC NULLS LAST, c.customer_name
+        LIMIT 20`,
+      { bind: [businessId, phone, `%${raw.replace(/[\\%_]/g, '\\$&')}%`, raw, code], type: QueryTypes.SELECT },
     );
     const [loyalty] = await this.sequelize.query<{ is_enabled: boolean; point_value: string; min_redeem_points: number }>(
       'SELECT is_enabled, point_value, min_redeem_points FROM customermgmt.loyalty_setting WHERE business_id = $1',
@@ -302,6 +314,7 @@ export class PosService {
 
     return {
       phone,
+      query: phone ? null : raw,
       found: rows.length > 0,
       customers: rows.map((r) => {
         const points = D(r.customer_loyalty_points ?? 0);

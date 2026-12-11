@@ -26,6 +26,38 @@ const SEQUELIZE_ERROR_MAP: Record<string, ErrorShape> = {
   SequelizeAccessDeniedError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Access Denied' },
 };
 
+/**
+ * Transient database failures, answered 503 so clients retry rather than treat them as a bug: the session timeouts
+ * set in DatabaseModule (lock wait too long, connection idle inside a transaction: rolled back, nothing saved) and
+ * a dropped connection (see the note on ECONNRESET).
+ */
+const RETRYABLE_SQLSTATES: Record<string, ErrorShape> = {
+  '55P03': { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database busy, please retry', details: { code: 'DB_LOCK_TIMEOUT' } },
+  '25P03': { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database busy, please retry', details: { code: 'DB_IDLE_TRANSACTION_TIMEOUT' } },
+  '57014': { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database busy, please retry', details: { code: 'DB_STATEMENT_TIMEOUT' } },
+  // The socket to the database dropped mid-request. An open transaction is rolled back by the server; a reset after
+  // COMMIT may still have saved, so retries must be idempotent (POS bills: same client_bill_uuid returns the saved bill).
+  ECONNRESET: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database connection lost, please retry', details: { code: 'DB_CONNECTION_LOST' } },
+  EPIPE: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database connection lost, please retry', details: { code: 'DB_CONNECTION_LOST' } },
+  ETIMEDOUT: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database connection lost, please retry', details: { code: 'DB_CONNECTION_LOST' } },
+};
+
+function sqlState(e: Error): string | undefined {
+  const x = e as { parent?: { code?: unknown }; original?: { code?: unknown }; code?: unknown };
+  const code = x.parent?.code ?? x.original?.code ?? x.code;
+
+  return typeof code === 'string' ? code : undefined;
+}
+
+function describeCause(e: unknown): string {
+  if (!(e instanceof Error)) return '';
+
+  const parent = (e as { parent?: { message?: string } }).parent?.message;
+  const code = sqlState(e);
+
+  return ` | ${e.name}: ${e.message || '(no message)'}${parent && parent !== e.message ? ` | ${parent}` : ''}${code ? ` [${code}]` : ''}`;
+}
+
 /** Global error handler: every error leaves as `{ success: false, statusCode, message, details? }`. */
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -40,7 +72,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const stack = exception instanceof Error ? exception.stack : undefined;
 
     if (status >= 500) {
-      this.logger.error(`${req.method} ${req.originalUrl} -> ${status} ${message}`, stack);
+      // Sequelize swaps the stack for a synthetic "Error at Query.run", so the cause is only in name / message / parent.
+      this.logger.error(`${req.method} ${req.originalUrl} -> ${status} ${message}${describeCause(exception)}`, stack);
     } else {
       this.logger.warn(`${req.method} ${req.originalUrl} -> ${status} ${message}`);
     }
@@ -76,6 +109,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     if (exception instanceof Error) {
+      const busy = RETRYABLE_SQLSTATES[sqlState(exception) ?? ''];
+
+      if (busy) return busy;
+
       const mapped = SEQUELIZE_ERROR_MAP[exception.name];
 
       if (mapped) {

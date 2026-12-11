@@ -59,7 +59,7 @@ export class GstRegistrationService {
 
     if (!parsed) throw new BadRequestException({ message: 'Invalid GSTIN', details: { code: 'GSTIN_INVALID' } });
 
-    await this.states.assertExists(parsed.stateCode);
+    await this.states.assertExists(parsed.stateCode, transaction);
 
     const entity = await this.entities.get(auth.businessId, legalEntityId, transaction);
 

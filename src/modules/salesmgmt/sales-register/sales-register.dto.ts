@@ -259,8 +259,19 @@ export class PosScanQueryDto {
   @ApiPropertyOptional({ format: 'uuid', description: 'For tier-only schemes' }) @IsOptional() @IsUUID() customer_master_id?: string;
 }
 
+/** "Search Customer by Mobile / Name [F3]": give phone, or q (mobile, name, customer code or GSTIN). */
 export class PosCustomerLookupQueryDto {
-  @ApiProperty({ example: '9810923811', description: 'Mobile number (any format)' }) @IsString() @MaxLength(20) phone!: string;
+  @ApiPropertyOptional({ example: '9810923811', description: 'Mobile number (any format): exact match on phone / WhatsApp' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  phone?: string;
+
+  @ApiPropertyOptional({ example: 'sharma', description: 'Mobile number, part of the name, customer code or GSTIN (min 2 characters)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  q?: string;
 }
 
 export class PosUpiQrQueryDto {

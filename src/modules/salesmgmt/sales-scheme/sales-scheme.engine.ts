@@ -51,6 +51,8 @@ export interface LineSchemeDiscount {
   scheme_id: string;
   scheme_name: string;
   label: string;
+  /** Units of this line given free by a buy_x_get_y "free" scheme ("Free Promotional Qty"); '0' otherwise. */
+  free_qty: string;
 }
 
 export interface CouponRule {
@@ -134,6 +136,30 @@ interface Application {
   rule: SchemeRule;
   shares: Map<number, Decimal>;
   total: Decimal;
+  /** Free units per line index (buy_x_get_y with benefit 'free', when max_discount did not cut the value). */
+  free?: Map<number, Decimal>;
+}
+
+/** Same-item buy_x_get_y: free units go to the cheapest lot slices first (as itemBenefit prices them). */
+function sameItemFreeUnits(rule: SchemeRule, slices: SchemeLine[]): Map<number, Decimal> {
+  const buy = D(rule.buy_qty ?? 0);
+  const get = D(rule.get_qty ?? 0);
+  const out = new Map<number, Decimal>();
+
+  if (buy.lte(0) || get.lte(0)) return out;
+
+  let free = sumQty(slices).div(buy.plus(get)).floor().times(get);
+
+  for (const l of [...slices].sort((a, b) => D(a.rate).comparedTo(b.rate))) {
+    if (free.lte(0)) break;
+
+    const units = Decimal.min(free, l.qty);
+
+    out.set(l.index, units);
+    free = free.minus(units);
+  }
+
+  return out;
 }
 
 /** Discount for one item (its lot slices) under a multi_buy / same-item buy_x_get_y / item_discount rule. */
@@ -205,6 +231,7 @@ function crossItemBenefit(rule: SchemeRule, lines: SchemeLine[]): Application | 
   let free = sumQty(buyLines).div(buy).floor().times(get);
   const factor = rule.benefit_type === 'free' ? new Decimal(1) : rule.benefit_type === 'percent_off' ? D(rule.benefit_value).div(100) : ZERO;
   const shares = new Map<number, Decimal>();
+  const freeUnits = new Map<number, Decimal>();
 
   for (const l of getLines) {
     if (free.lte(0)) break;
@@ -213,10 +240,12 @@ function crossItemBenefit(rule: SchemeRule, lines: SchemeLine[]): Application | 
     const amount = Decimal.min(new Decimal(money(units.times(l.rate).times(factor))), l.net);
 
     if (amount.gt(0)) shares.set(l.index, amount);
+    if (amount.gt(0) && rule.benefit_type === 'free') freeUnits.set(l.index, units);
     free = free.minus(units);
   }
 
   let total = [...shares.values()].reduce((acc, s) => acc.plus(s), ZERO);
+  let capped = false;
 
   if (rule.max_discount && total.gt(rule.max_discount)) {
     const keys = [...shares.keys()];
@@ -224,9 +253,10 @@ function crossItemBenefit(rule: SchemeRule, lines: SchemeLine[]): Application | 
 
     keys.forEach((k, i) => shares.set(k, parts[i]));
     total = D(rule.max_discount);
+    capped = true;
   }
 
-  return total.gt(0) ? { rule, shares, total } : null;
+  return total.gt(0) ? { rule, shares, total, free: capped ? undefined : freeUnits } : null;
 }
 
 /**
@@ -248,8 +278,11 @@ export function applyItemSchemes(rules: SchemeRule[], lines: SchemeLine[]): Line
     }
 
     for (const slices of byItem(eligible.filter((l) => matchesTargets(rule.buy, l)))) {
-      const app = spread(rule, slices, itemBenefit(rule, slices));
+      const raw = itemBenefit(rule, slices);
+      const app = spread(rule, slices, raw);
 
+      // Units are only "free" when the whole value of them was given (no max_discount / line cap cut it).
+      if (app && rule.scheme_type === 'buy_x_get_y' && rule.benefit_type === 'free' && app.total.eq(money(raw))) app.free = sameItemFreeUnits(rule, slices);
       if (app) candidates.push(app);
     }
   }
@@ -264,7 +297,14 @@ export function applyItemSchemes(rules: SchemeRule[], lines: SchemeLine[]): Line
 
     for (const [index, amount] of app.shares) {
       taken.add(index);
-      out.push({ index, amount: money(amount), scheme_id: app.rule.id, scheme_name: app.rule.scheme_name, label: app.rule.scheme_label ?? app.rule.scheme_name });
+      out.push({
+        index,
+        amount: money(amount),
+        scheme_id: app.rule.id,
+        scheme_name: app.rule.scheme_name,
+        label: app.rule.scheme_label ?? app.rule.scheme_name,
+        free_qty: (app.free?.get(index) ?? ZERO).toString(),
+      });
     }
   }
 

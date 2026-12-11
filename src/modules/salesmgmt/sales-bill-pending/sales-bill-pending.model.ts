@@ -1,6 +1,6 @@
 import { Column, DataType, Table } from 'sequelize-typescript';
 import { BusinessLineModel } from '../../../common/models/business-line.model';
-import { ISalesBillPending, ISalesBillPendingCreation } from './sales-bill-pending.interface';
+import { HeldBillHeader, ISalesBillPending, ISalesBillPendingCreation } from './sales-bill-pending.interface';
 
 /** salesmgmt.sales_bill_pending — held / parked POS bills, one row per line, grouped by pending_bill_ref (client SalesBillPending). */
 @Table({ schema: 'salesmgmt', tableName: 'sales_bill_pending' })
@@ -54,10 +54,22 @@ export class SalesBillPendingModel extends BusinessLineModel<ISalesBillPending, 
   declare item_discount_pct: string;
 
   @Column({ type: DataType.DECIMAL(7, 4), allowNull: true })
-  declare item_gst: string;
+  declare item_gst: string | null;
 
   @Column({ type: DataType.DECIMAL(18, 2), allowNull: true })
   declare item_row_total: string;
+
+  @Column({ type: DataType.DECIMAL(18, 2), allowNull: true })
+  declare item_discount_amount: string | null;
+
+  @Column({ type: DataType.UUID, allowNull: true })
+  declare item_tax_master_id: string | null;
+
+  @Column({ type: DataType.JSONB, allowNull: true })
+  declare item_serial_numbers: string[] | null;
+
+  @Column({ type: DataType.JSONB, allowNull: false, defaultValue: {} })
+  declare pending_bill_header: HeldBillHeader;
 
   @Column({ type: DataType.UUID, allowNull: true })
   declare employee_master_id: string | null;
