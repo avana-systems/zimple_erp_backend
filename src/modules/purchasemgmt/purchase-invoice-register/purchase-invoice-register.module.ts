@@ -21,6 +21,6 @@ import { PurchaseMatchService } from './purchase-match.service';
   ],
   controllers: [PurchaseInvoiceRegisterController, PurchaseEntryController],
   providers: [PurchaseInvoiceRegisterService, PurchaseEntryService, PurchaseMatchService],
-  exports: [PurchaseInvoiceRegisterService, PurchaseMatchService],
+  exports: [PurchaseInvoiceRegisterService, PurchaseMatchService, PurchaseEntryService],
 })
 export class PurchaseInvoiceRegisterModule {}

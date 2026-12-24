@@ -1,11 +1,15 @@
 import { Injectable } from '@nestjs/common';
+import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { InjectModel } from '@nestjs/sequelize';
 import { QueryTypes, Transaction } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { AccountsMasterService } from '../../accounts/accounts-master/accounts-master.service';
 import { PostingContextService } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
+import { D } from '../../../common/utils/money.util';
 import { LinkResult, PurchaseBuildContext, PurchaseDocumentService, RegisterRepo, StockPlanLine } from '../purchase-document/purchase-document.service';
+import { orderLineBalances } from '../purchase-order-register/purchase-order-fulfilment.util';
+import { applyOrderPriceTiers } from '../purchase-order-register/purchase-order-tiers.util';
 import { PURCHASE_CHALLAN_REGISTER_CONFIG } from './purchase-challan-register.interface';
 import { PurchaseChallanRegisterDetailsModel, PurchaseChallanRegisterModel } from './purchase-challan-register.model';
 
@@ -50,6 +54,53 @@ export class PurchaseChallanRegisterService extends PurchaseDocumentService<Purc
     );
 
     return business?.stock_posting_point === 'delivery' ? lines.map((line) => ({ line, direction: 1 as const })) : [];
+  }
+
+  /**
+   * No over-receipt: lines linked to a PO line may together (with other live GRNs of the order) take at most the ordered
+   * quantity. Free quantity is not counted. Lines not linked to a PO line are not checked.
+   */
+  protected async beforeSave(ctx: PurchaseBuildContext, header: Record<string, unknown>, lines: Record<string, unknown>[]) {
+    const orderId = header.purchase_order_register_id as string | null;
+
+    if (!orderId) return;
+
+    const wanted = new Map<string, { qty: ReturnType<typeof D>; lineNo: number }>();
+
+    for (const l of lines) {
+      const id = l.purchase_order_register_details_id as string | null;
+
+      if (!id) continue;
+      wanted.set(id, { qty: (wanted.get(id)?.qty ?? D(0)).plus(l.item_child_qty as string), lineNo: wanted.get(id)?.lineNo ?? (l.line_no as number) });
+    }
+    if (!wanted.size) return;
+
+    const balances = await orderLineBalances(this.sequelize, ctx.auth.businessId, orderId, { excludeChallanId: ctx.existingId, transaction: ctx.transaction });
+
+    for (const b of balances) {
+      const w = wanted.get(b.purchase_order_register_details_id);
+
+      if (w && w.qty.gt(b.balance_qty)) {
+        this.fail(`Line ${w.lineNo}: receiving ${w.qty.toFixed(3)} but only ${b.balance_qty} of ${b.ordered_qty} ordered is still to receive`, 'OVER_RECEIPT', {
+          line_no: w.lineNo,
+          ordered_qty: b.ordered_qty,
+          received_qty: b.received_qty,
+          balance_qty: b.balance_qty,
+        });
+      }
+    }
+  }
+
+  /** Goods arrived against an order: the selling tiers planned on the order go to the items. */
+  protected async afterPost(auth: BusinessAuthUser, header: PurchaseChallanRegisterModel, transaction: Transaction) {
+    if (!header.purchase_order_register_id) return;
+
+    const lines = await this.sequelize.query<{ item_master_id: string }>(
+      'SELECT DISTINCT item_master_id FROM purchasemgmt.purchase_challan_register_details WHERE business_id = $1 AND purchase_challan_register_id = $2',
+      { bind: [header.business_id, header.id], type: QueryTypes.SELECT, transaction },
+    );
+
+    await applyOrderPriceTiers(this.sequelize, auth, header.purchase_order_register_id, lines.map((l) => l.item_master_id), transaction);
   }
 
   protected async assertLinksPostable(header: PurchaseChallanRegisterModel, transaction: Transaction) {

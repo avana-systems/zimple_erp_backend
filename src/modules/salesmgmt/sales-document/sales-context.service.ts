@@ -7,6 +7,7 @@ import { D, money, qty, rate4 } from '../../../common/utils/money.util';
 import { loadTiers, pickTier, PriceTierRow, tierRate } from '../../inventorymgmt/item-price-tier/item-price-tier.util';
 import { PostingLocation } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
+import { orderLineFulfilmentSql } from './order-fulfilment.util';
 import { parseScaleLabel } from './sales-pricing.util';
 import { computeSalesLine, SalesTaxResult } from './sales-tax.util';
 
@@ -484,22 +485,50 @@ export class SalesContextService {
     return null;
   }
 
-  /** Goods of the order have left (billed or delivered): its active reservations are fulfilled. */
-  async fulfilOrderReservations(businessId: string, orderId: string, transaction: Transaction) {
-    await this.sequelize.query(
-      `UPDATE inventorymgmt.stock_reservation SET status = 'fulfilled', fulfilled_qty = reserved_qty, updated_at = now()
-        WHERE business_id = $1 AND source_doc_type = 'sales_order' AND source_doc_id = $2 AND status = 'active'`,
-      { bind: [businessId, orderId], transaction },
-    );
+  /** Goods of the order have left (billed or delivered): its reservations shrink to what is still to go out. */
+  fulfilOrderReservations(businessId: string, orderId: string, transaction: Transaction) {
+    return this.syncOrderReservations(businessId, orderId, transaction);
   }
 
-  /** The bill / challan that took the goods out was cancelled: the order holds its stock again (unless the order was cancelled). */
-  async reopenOrderReservations(businessId: string, orderId: string, transaction: Transaction) {
+  /** The bill / challan that took the goods out was cancelled: the order holds that stock again (unless the order was cancelled). */
+  reopenOrderReservations(businessId: string, orderId: string, transaction: Transaction) {
+    return this.syncOrderReservations(businessId, orderId, transaction);
+  }
+
+  /**
+   * Matches a confirmed order's reservations to what is still to leave the store, per order line: a line reserves
+   * at most its ordered qty less what bills / challans already took out (order-fulfilment.util), so a part-billed
+   * order keeps holding the balance and a cancelled bill gives its qty back. Once the order was carried whole into
+   * a challan that is out, or a proforma that is billed, nothing more can leave against it: everything is fulfilled.
+   * Cancelled orders and expired reservations are left alone.
+   */
+  async syncOrderReservations(businessId: string, orderId: string, transaction: Transaction) {
     await this.sequelize.query(
-      `UPDATE inventorymgmt.stock_reservation r SET status = 'active', fulfilled_qty = 0, updated_at = now()
-         FROM salesmgmt.sales_order_register o
-        WHERE r.business_id = $1 AND r.source_doc_type = 'sales_order' AND r.source_doc_id = $2 AND r.status = 'fulfilled'
-          AND o.business_id = r.business_id AND o.id = r.source_doc_id AND o.status = 'posted'`,
+      `WITH o AS (
+         SELECT h.id,
+                COALESCE((h.converted_doc_type = 'sales_delivery_challan' AND EXISTS (
+                            SELECT 1 FROM salesmgmt.sales_delivery_challan_register c WHERE c.business_id = h.business_id AND c.id = h.converted_doc_id AND c.status = 'posted'))
+                      OR (h.converted_doc_type = 'sales_proforma' AND EXISTS (
+                            SELECT 1 FROM salesmgmt.sales_proforma_register p WHERE p.business_id = h.business_id AND p.id = h.converted_doc_id AND p.status = 'posted' AND p.converted_doc_id IS NOT NULL)), false) AS closed
+           FROM salesmgmt.sales_order_register h
+          WHERE h.business_id = $1 AND h.id = $2 AND h.status = 'posted'),
+       f AS (${orderLineFulfilmentSql('o.id = $2')}),
+       x AS (
+         SELECT r.id, r.reserved_qty,
+                CASE WHEN o.closed THEN r.reserved_qty
+                     ELSE r.reserved_qty - LEAST(r.reserved_qty, GREATEST(0, (f.item_qty - f.delivered_qty)
+                            - COALESCE(sum(r.reserved_qty) OVER (PARTITION BY r.source_line_id ORDER BY r.created_at, r.id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)))
+                END AS fulfilled
+           FROM inventorymgmt.stock_reservation r
+           JOIN o ON o.id = r.source_doc_id
+           LEFT JOIN f ON f.order_line_id = r.source_line_id
+          WHERE r.business_id = $1 AND r.source_doc_type = 'sales_order' AND r.source_doc_id = $2 AND r.status IN ('active', 'fulfilled'))
+       UPDATE inventorymgmt.stock_reservation r
+          SET fulfilled_qty = COALESCE(x.fulfilled, x.reserved_qty),
+              status = CASE WHEN COALESCE(x.fulfilled, x.reserved_qty) >= x.reserved_qty THEN 'fulfilled' ELSE 'active' END,
+              updated_at = now()
+         FROM x
+        WHERE r.id = x.id`,
       { bind: [businessId, orderId], transaction },
     );
   }

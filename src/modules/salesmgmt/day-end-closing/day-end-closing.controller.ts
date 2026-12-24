@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestj
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { CurrentUser, RequirePermission } from '../../../common/auth/decorators';
+import { SubmitShiftCloseDto } from '../cashier-shift/cashier-shift.dto';
 import { CloseDayDto, DayEndQueryDto, DayEndReportQueryDto, ReopenDayDto } from './day-end-closing.dto';
 import { DayEndClosingService } from './day-end-closing.service';
 
@@ -43,5 +44,29 @@ export class DayEndClosingController {
   @ApiOperation({ summary: 'Reopen a closed day' })
   reopen(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReopenDayDto) {
     return this.days.reopen(user, id, dto);
+  }
+}
+
+/** Day-End Closing screen actions on one till shift (kept here: they close the day, which the shift module must not depend on). */
+@ApiTags('Sales · Day end')
+@Controller('cashier-shifts')
+export class ShiftDayEndController {
+  constructor(private readonly days: DayEndClosingService) {}
+
+  @Get(':id/z-report')
+  @RequirePermission('salesmgmt.shift.manage')
+  @ApiOperation({ summary: 'Preview Z-Report: X-report while the shift is open, Z-report once closed (bills, voids, returns, GST by rate, tenders, Khata, drawer, denominations)' })
+  zReport(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.days.zReport(user.businessId, id);
+  }
+
+  @Post(':id/submit')
+  @RequirePermission('salesmgmt.shift.manage')
+  @ApiOperation({
+    summary:
+      'Submit Cash & Close Day (F10): closes the shift (denominations, tenders, safe drop) and the business day when no other shift is open — atomically; close_day needs salesmgmt.day_end.manage',
+  })
+  submit(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SubmitShiftCloseDto) {
+    return this.days.submitShift(user, id, dto);
   }
 }

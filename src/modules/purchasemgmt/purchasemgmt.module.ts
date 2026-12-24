@@ -6,6 +6,7 @@ import { PurchaseChallanRegisterModule } from './purchase-challan-register/purch
 import { PurchaseChallanReturnRegisterModule } from './purchase-challan-return-register/purchase-challan-return-register.module';
 import { PurchaseFormulaModule } from './purchase-formula/purchase-formula.module';
 import { PurchaseInvoiceRegisterModule } from './purchase-invoice-register/purchase-invoice-register.module';
+import { PurchaseOrderEntryModule } from './purchase-order-entry/purchase-order-entry.module';
 import { PurchaseOrderRegisterModule } from './purchase-order-register/purchase-order-register.module';
 import { PurchasePriceHistoryModule } from './purchase-price-history/purchase-price-history.module';
 import { PurchaseRequisitionRegisterModule } from './purchase-requisition-register/purchase-requisition-register.module';
@@ -22,6 +23,7 @@ import { SupplierStatementModule } from './supplier-statement/supplier-statement
 @Module({
   imports: [
     PurchaseOrderRegisterModule,
+    PurchaseOrderEntryModule,
     PurchaseChallanRegisterModule,
     PurchaseChallanReturnRegisterModule,
     PurchaseInvoiceRegisterModule,

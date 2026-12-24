@@ -39,24 +39,11 @@ export class PosService {
    */
   async context(auth: BusinessAuthUser, q: PosContextQueryDto) {
     const businessId = auth.businessId;
-    const today = todayIst();
     const location = await this.posting.location(businessId, q.location_master_id);
     const settings = await this.sales.settings(businessId);
 
-    const [[year], [gst], counters, [badges], mops, groups, [person], [dayClosed]] = await Promise.all([
-      this.sequelize.query<{ id: string; fy_label: string; start_date: string; end_date: string; status: string }>(
-        `SELECT id, fy_label, start_date, end_date, status FROM accounts.financial_year
-          WHERE business_id = $1 AND legal_entity_master_id = $2 AND $3::date BETWEEN start_date AND end_date`,
-        { bind: [businessId, location.legal_entity_master_id, today], type: QueryTypes.SELECT },
-      ),
-      this.sequelize.query<{ id: string; gstin: string; is_active: boolean; einvoice_enabled: boolean; ewaybill_enabled: boolean; effective_from: string; effective_to: string | null; has_einvoice_credentials: boolean; last_irn_at: string | null }>(
-        `SELECT g.id, g.gstin, g.is_active, g.einvoice_enabled, g.ewaybill_enabled, g.effective_from, g.effective_to,
-                (g.einvoice_username IS NOT NULL AND g.einvoice_password_enc IS NOT NULL) AS has_einvoice_credentials,
-                (SELECT max(e.created_at) FROM salesmgmt.einvoice_log e WHERE e.business_id = g.business_id AND e.gstin = g.gstin AND e.status IN ('success', 'dry_run')) AS last_irn_at
-           FROM mastercreations.location_master l JOIN mastercreations.gst_registration g ON g.business_id = l.business_id AND g.id = l.gst_registration_id
-          WHERE l.business_id = $1 AND l.id = $2`,
-        { bind: [businessId, location.id], type: QueryTypes.SELECT },
-      ),
+    const [header, counters, [badges], mops, groups] = await Promise.all([
+      this.screenHeader(auth, location),
       this.sequelize.query<{ id: string; counter_master_code: number; counter_name: string; counter_device_id: string | null; receipt_printer: string | null; shift: Row | null }>(
         `SELECT c.id, c.counter_master_code, c.counter_name, c.counter_device_id, c.receipt_printer,
                 (SELECT json_build_object('cashier_shift_id', s.id, 'cashier_shift_code', s.cashier_shift_code, 'business_date', s.business_date, 'opened_at', s.opened_at,
@@ -87,19 +74,6 @@ export class PosService {
           WHERE business_id = $1 AND is_active AND item_is_quick_pick GROUP BY 1 ORDER BY min(item_quick_pick_sort), 1`,
         { bind: [businessId], type: QueryTypes.SELECT },
       ),
-      auth.principal === 'employee'
-        ? this.sequelize.query<{ name: string; code: number | null }>(
-            `SELECT trim(first_name || ' ' || coalesce(last_name, '')) AS name, employee_master_code AS code FROM mastercreations.employee_master WHERE business_id = $1 AND id = $2`,
-            { bind: [businessId, auth.employeeId], type: QueryTypes.SELECT },
-          )
-        : this.sequelize.query<{ name: string; code: number | null }>(
-            `SELECT trim(first_name || ' ' || coalesce(last_name, '')) AS name, NULL::int AS code FROM mastercreations.owner_master WHERE id = $1`,
-            { bind: [auth.ownerId], type: QueryTypes.SELECT },
-          ),
-      this.sequelize.query<{ id: string }>(
-        `SELECT id FROM salesmgmt.day_end_closing WHERE business_id = $1 AND location_master_id = $2 AND business_date = $3::date AND status = 'closed'`,
-        { bind: [businessId, location.id, today], type: QueryTypes.SELECT },
-      ),
     ]);
 
     if (q.counter_master_id && !counters.length) {
@@ -107,33 +81,25 @@ export class PosService {
     }
 
     const counter = q.counter_master_id ? counters[0] : null;
-    const blockers: { code: string; message: string }[] = [];
+    const blockers = [...header.blockers];
+    const year = header.financial_year;
 
-    if (!year) blockers.push({ code: 'NO_FINANCIAL_YEAR', message: `No financial year covers ${today}` });
-    else if (year.status !== 'open') blockers.push({ code: 'FINANCIAL_YEAR_CLOSED', message: `Financial year ${year.fy_label} is closed` });
-    if (dayClosed) blockers.push({ code: 'DAY_CLOSED', message: `Business day ${today} is closed at this location` });
     if (settings.require_open_shift && !counter) blockers.push({ code: 'COUNTER_REQUIRED', message: 'Pick a counter: an open shift is required to bill' });
     if (settings.require_open_shift && counter && !counter.shift) blockers.push({ code: 'SHIFT_NOT_OPEN', message: `No open shift on ${counter.counter_name}` });
 
-    const quarter = year
-      ? Math.floor(((Number(today.slice(0, 4)) - Number(year.start_date.slice(0, 4))) * 12 + Number(today.slice(5, 7)) - Number(year.start_date.slice(5, 7))) / 3) + 1
-      : null;
-    const gstActive = !!gst && gst.is_active && gst.effective_from <= today && (!gst.effective_to || gst.effective_to >= today);
-
     return {
-      business_date: today,
-      server_time: new Date().toISOString(),
+      business_date: header.business_date,
+      server_time: header.server_time,
       location: { id: location.id, location_name: location.location_name, state_code: location.state_code },
-      financial_year: year ? { id: year.id, fy_label: year.fy_label, status: year.status, quarter, quarter_label: `Q${quarter}` } : null,
+      financial_year: year,
       bill_no: {
         next_bill_num: year ? await peekDocNo(this.sequelize, 'salesmgmt.sales_register', businessId, year.id, settings.bill_number_prefix, salesDocYear(year.fy_label)) : null,
         /** The number is given on save; another counter saving first moves it on. */
         reserved: false,
       },
-      gst: gst ? { gst_registration_id: gst.id, gstin: gst.gstin, active: gstActive, einvoice_enabled: gst.einvoice_enabled, ewaybill_enabled: gst.ewaybill_enabled } : null,
-      /** E-invoice (IRP) link: provider "nic" sends to the portal, "dry_run" simulates IRNs until NIC API credentials are set; configured also needs this GSTIN's portal user. */
-      gsp: this.einvoiceStatus(gst),
-      operator: { principal: auth.principal, actor_id: auth.actorId, name: person?.name ?? null, employee_master_code: person?.code ?? null },
+      gst: header.gst,
+      gsp: header.gsp,
+      operator: header.operator,
       counter: counter
         ? {
             counter_master_id: counter.id,
@@ -159,6 +125,81 @@ export class PosService {
       payment_modes: mops.map((m) => ({ mode_of_payment_id: m.id, mop_name: m.mop_name, mop_type: m.mop_type, upi_qr_ready: m.mop_type === 'upi' && !!m.mop_upi_vpa })),
       quick_pick_groups: groups,
       can_bill: blockers.length === 0,
+      blockers,
+    };
+  }
+
+  /**
+   * The app-shell strip every entry screen shows (POS, sales order, …): business date, FY + quarter
+   * ("FY 2024-25 (Q3)"), the location's GSTIN and whether it is live ("GSTN Active"), the e-invoice link
+   * ("GSTN Synced"), the signed-in person with designation and roles ("Rajesh Sharma · CFO / Admin"), and the
+   * FY / day-closed blockers. Problems come back as blockers, not errors.
+   */
+  async screenHeader(auth: BusinessAuthUser, location: { id: string; legal_entity_master_id: string }, date: string = todayIst()) {
+    const businessId = auth.businessId;
+    const [[year], [gst], [person], [dayClosed]] = await Promise.all([
+      this.sequelize.query<{ id: string; fy_label: string; start_date: string; end_date: string; status: string }>(
+        `SELECT id, fy_label, start_date, end_date, status FROM accounts.financial_year
+          WHERE business_id = $1 AND legal_entity_master_id = $2 AND $3::date BETWEEN start_date AND end_date`,
+        { bind: [businessId, location.legal_entity_master_id, date], type: QueryTypes.SELECT },
+      ),
+      this.sequelize.query<{ id: string; gstin: string; is_active: boolean; einvoice_enabled: boolean; ewaybill_enabled: boolean; effective_from: string; effective_to: string | null; has_einvoice_credentials: boolean; last_irn_at: string | null }>(
+        `SELECT g.id, g.gstin, g.is_active, g.einvoice_enabled, g.ewaybill_enabled, g.effective_from, g.effective_to,
+                (g.einvoice_username IS NOT NULL AND g.einvoice_password_enc IS NOT NULL) AS has_einvoice_credentials,
+                (SELECT max(e.created_at) FROM salesmgmt.einvoice_log e WHERE e.business_id = g.business_id AND e.gstin = g.gstin AND e.status IN ('success', 'dry_run')) AS last_irn_at
+           FROM mastercreations.location_master l JOIN mastercreations.gst_registration g ON g.business_id = l.business_id AND g.id = l.gst_registration_id
+          WHERE l.business_id = $1 AND l.id = $2`,
+        { bind: [businessId, location.id], type: QueryTypes.SELECT },
+      ),
+      auth.principal === 'employee'
+        ? this.sequelize.query<{ name: string; code: number | null; designation: string | null; roles: string[] | null }>(
+            `SELECT trim(e.first_name || ' ' || coalesce(e.last_name, '')) AS name, e.employee_master_code AS code, e.designation,
+                    (SELECT array_agg(DISTINCT r.role_name ORDER BY r.role_name)
+                       FROM mastercreations.employee_role_scope s JOIN mastercreations.role_master r ON r.business_id = s.business_id AND r.id = s.role_master_id
+                      WHERE s.business_id = e.business_id AND s.employee_master_id = e.id AND s.valid_from <= now() AND (s.valid_to IS NULL OR s.valid_to > now())) AS roles
+               FROM mastercreations.employee_master e WHERE e.business_id = $1 AND e.id = $2`,
+            { bind: [businessId, auth.employeeId], type: QueryTypes.SELECT },
+          )
+        : this.sequelize.query<{ name: string; code: number | null; designation: string | null; roles: string[] | null }>(
+            `SELECT trim(first_name || ' ' || coalesce(last_name, '')) AS name, NULL::int AS code, NULL::text AS designation, ARRAY['Owner'] AS roles
+               FROM mastercreations.owner_master WHERE id = $1`,
+            { bind: [auth.ownerId], type: QueryTypes.SELECT },
+          ),
+      this.sequelize.query<{ id: string }>(
+        `SELECT id FROM salesmgmt.day_end_closing WHERE business_id = $1 AND location_master_id = $2 AND business_date = $3::date AND status = 'closed'`,
+        { bind: [businessId, location.id, date], type: QueryTypes.SELECT },
+      ),
+    ]);
+    const blockers: { code: string; message: string }[] = [];
+
+    if (!year) blockers.push({ code: 'NO_FINANCIAL_YEAR', message: `No financial year covers ${date}` });
+    else if (year.status !== 'open') blockers.push({ code: 'FINANCIAL_YEAR_CLOSED', message: `Financial year ${year.fy_label} is closed` });
+    if (dayClosed) blockers.push({ code: 'DAY_CLOSED', message: `Business day ${date} is closed at this location` });
+
+    const quarter = year
+      ? Math.floor(((Number(date.slice(0, 4)) - Number(year.start_date.slice(0, 4))) * 12 + Number(date.slice(5, 7)) - Number(year.start_date.slice(5, 7))) / 3) + 1
+      : null;
+    const gstActive = !!gst && gst.is_active && gst.effective_from <= date && (!gst.effective_to || gst.effective_to >= date);
+    const roles = person?.roles ?? [];
+
+    return {
+      business_date: date,
+      server_time: new Date().toISOString(),
+      financial_year: year ? { id: year.id, fy_label: year.fy_label, status: year.status, quarter, quarter_label: `Q${quarter}` } : null,
+      gst: gst ? { gst_registration_id: gst.id, gstin: gst.gstin, active: gstActive, einvoice_enabled: gst.einvoice_enabled, ewaybill_enabled: gst.ewaybill_enabled } : null,
+      /** E-invoice (IRP) link: provider "nic" sends to the portal, "dry_run" simulates IRNs until NIC API credentials are set; configured also needs this GSTIN's portal user. */
+      gsp: this.einvoiceStatus(gst),
+      operator: {
+        principal: auth.principal,
+        actor_id: auth.actorId,
+        name: person?.name ?? null,
+        employee_master_code: person?.code ?? null,
+        designation: person?.designation ?? null,
+        roles,
+        /** "CFO / Admin": designation and first role, whichever exist. */
+        role_label: [person?.designation, roles[0]].filter((x): x is string => !!x).join(' / ') || null,
+      },
+      day_closed: !!dayClosed,
       blockers,
     };
   }

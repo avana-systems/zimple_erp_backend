@@ -7,11 +7,14 @@ import {
   IsBoolean,
   IsDateString,
   IsIn,
+  IsInt,
   IsNumberString,
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
+  Min,
   MinLength,
   ValidateNested,
 } from 'class-validator';
@@ -45,7 +48,7 @@ export class SalesOrderAdvanceDto {
   comments?: string;
 }
 
-/** Create or replace a sales order (SRD 3.09-3.10); saved as draft ("Hold Order") unless post: true ("Confirm Sales Order"). */
+/** Create or replace a sales order (SRD 3.09-3.10); saved as draft ("Hold Order", reserves stock for a few days) unless post: true ("Confirm Sales Order"). */
 export class SaveSalesOrderRegisterDto {
   @ApiProperty({ format: 'uuid' })
   @IsUUID()
@@ -109,7 +112,7 @@ export class SaveSalesOrderRegisterDto {
   @MaxLength(1000)
   comments?: string;
 
-  @ApiPropertyOptional({ default: false, description: 'Confirm (F8): post and reserve stock' })
+  @ApiPropertyOptional({ default: false, description: 'Confirm (F8): post; stock is reserved either way, a confirmed reservation runs to the delivery date' })
   @IsOptional()
   @IsBoolean()
   post?: boolean;
@@ -157,6 +160,39 @@ export class SalesOrderContextQueryDto {
   @IsOptional()
   @IsUUID()
   customer_master_id?: string;
+
+  @ApiPropertyOptional({ format: 'uuid', description: 'Till taking advances: adds its open shift' })
+  @IsOptional()
+  @IsUUID()
+  counter_master_id?: string;
+}
+
+/** "Fast Pick / Popular Items": most-ordered items at the location, by item category tab. */
+export class PopularItemsQueryDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  location_master_id!: string;
+
+  @ApiPropertyOptional({ format: 'uuid', description: 'Category tab ("Groceries"); omitted = All Items' })
+  @IsOptional()
+  @IsUUID()
+  item_category_id?: string;
+
+  @ApiPropertyOptional({ default: 90, description: 'Look-back window for popularity (days)' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(7)
+  @Max(365)
+  days?: number;
+
+  @ApiPropertyOptional({ default: 24 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
 }
 
 export class SalesOrderAvailabilityQueryDto {
@@ -208,4 +244,78 @@ export class RefundSalesOrderAdvanceDto {
   @MinLength(3)
   @MaxLength(500)
   reason!: string;
+}
+
+// ---------------------------------------------------------------- Sales Order Register & Fulfillment Tracker
+
+/** Fulfilment status of a sales order in the register ("Pending", "Invoiced", …). */
+export const ORDER_LIFECYCLE = ['held', 'pending', 'partially_dispatched', 'dispatched', 'partially_invoiced', 'invoiced', 'cancelled'] as const;
+export type OrderLifecycle = (typeof ORDER_LIFECYCLE)[number];
+/**
+ * "All Fulfillment" filter: a lifecycle status, or open (confirmed, not fully invoiced), pending_dispatch (confirmed,
+ * nothing out yet), overdue / due_today (open, by expected delivery). Older clients: draft = held, posted = any confirmed.
+ */
+export const ORDER_STATUS_FILTERS = [...ORDER_LIFECYCLE, 'open', 'pending_dispatch', 'overdue', 'due_today', 'draft', 'posted'] as const;
+/** Today / This Week (Monday–Sunday) / This Month, in IST; overrides from / to. */
+export const ORDER_PERIODS = ['today', 'this_week', 'this_month'] as const;
+
+/** Filters shared by the register list, summary tiles, Excel export and register print. */
+export class OrderRegisterFilterDto {
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  location_master_id?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  customer_master_id?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  sales_agent_master_id?: string;
+
+  @ApiPropertyOptional({ enum: ORDER_PERIODS, description: 'Today / This Week / This Month (IST); overrides from / to' })
+  @IsOptional()
+  @IsIn(ORDER_PERIODS)
+  period?: (typeof ORDER_PERIODS)[number];
+
+  @ApiPropertyOptional({ example: '2025-03-01', description: 'Order date from' })
+  @IsOptional()
+  @IsDateString({ strict: true })
+  from?: string;
+
+  @ApiPropertyOptional({ example: '2025-03-31' })
+  @IsOptional()
+  @IsDateString({ strict: true })
+  to?: string;
+
+  @ApiPropertyOptional({ description: 'SO no, customer name / phone, customer PO ref or GSTIN' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  search?: string;
+}
+
+export class OrderRegisterQueryDto extends OrderRegisterFilterDto {
+  @ApiPropertyOptional({ enum: ORDER_STATUS_FILTERS, description: 'All Fulfillment = omit' })
+  @IsOptional()
+  @IsIn(ORDER_STATUS_FILTERS)
+  status?: (typeof ORDER_STATUS_FILTERS)[number];
+
+  @ApiPropertyOptional({ default: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page: number = 1;
+
+  @ApiPropertyOptional({ default: 50 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  pageSize: number = 50;
 }

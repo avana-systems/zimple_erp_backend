@@ -12,6 +12,7 @@ import { PostingContextService } from '../../inventorymgmt/stock-register/postin
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
 import { SalesContextService, SalesSettingRow } from '../sales-document/sales-context.service';
 import { SalesLineDto } from '../sales-document/sales-document.dto';
+import { addDays, csvFile, daysBetween, pctChange, previousPeriod } from '../../../common/utils/register.util';
 import { SalesDocumentInput, SalesDocumentService, SalesDocWarning, taxSummary } from '../sales-document/sales-document.service';
 import {
   QuotationContextQueryDto,
@@ -29,23 +30,6 @@ const PRINT_LIMIT = 2_000;
 /** Used until migration 20261224000100 adds sales_setting.quotation_validity_days. */
 const DEFAULT_VALIDITY_DAYS = 14;
 const inr = (v: unknown) => `₹${new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(v))}`;
-
-const addDays = (date: string, days: number) => new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
-const daysBetween = (from: string, to: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
-/** Period to compare against: the previous calendar month(s) for whole-month ranges ("This Month"), otherwise the same number of days just before. */
-const previousPeriod = (from: string, to: string) => {
-  const end = addDays(to, 1);
-
-  if (from.endsWith('-01') && end.endsWith('-01')) {
-    const months = (Number(end.slice(0, 4)) - Number(from.slice(0, 4))) * 12 + Number(end.slice(5, 7)) - Number(from.slice(5, 7));
-    const start = new Date(Date.UTC(Number(from.slice(0, 4)), Number(from.slice(5, 7)) - 1 - months, 1)).toISOString().slice(0, 10);
-
-    return { from: start, to: addDays(from, -1) };
-  }
-
-  return { from: addDays(from, -(daysBetween(from, to) + 1)), to: addDays(from, -1) };
-};
-const pctChange = (now: number | string, before: number | string) => (D(before).isZero() ? null : D(now).minus(before).div(before).times(100).toDecimalPlaces(1).toFixed(1));
 
 /** Quotations (SRD 3.07-3.08) on the shared sales document engine, plus the Quotation Register screen. */
 @Injectable()
@@ -219,23 +203,15 @@ export class SalesQuotationRegisterService extends SalesDocumentService {
   async exportCsv(businessId: string, q: QuotationRegisterQueryDto): Promise<StreamableFile> {
     const rows = await this.allRows(businessId, q, EXPORT_LIMIT);
     const header = ['Quotation No', 'Quotation Date', 'Reference', 'Customer', 'GSTIN', 'Phone', 'Salesperson', 'Valid Until', 'Items', 'Qty', 'Quoted Total', 'Status', 'Converted To'];
-    const cell = (v: unknown) => {
-      const s = v === null || v === undefined ? '' : String(v);
 
-      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const lines = rows.map((r) =>
-      [
+    return csvFile(
+      header,
+      rows.map((r) => [
         r.quotation_num, r.quotation_date, r.reference_no, r.customer_name, r.customer_gstin, r.customer_phone, r.sales_agent_name, r.valid_until,
         r.item_count, r.total_qty, r.total_amount, r.lifecycle_status, r.converted_doc_num,
-      ].map(cell).join(','),
+      ]),
+      `quotation-register-${q.from ?? 'all'}-${q.to ?? todayIst()}.csv`,
     );
-    const csv = `﻿${[header.join(','), ...lines].join('\r\n')}\r\n`;
-
-    return new StreamableFile(Buffer.from(csv, 'utf8'), {
-      type: 'text/csv; charset=utf-8',
-      disposition: `attachment; filename="quotation-register-${q.from ?? 'all'}-${q.to ?? todayIst()}.csv"`,
-    });
   }
 
   /** "Print Register": business header, the filtered rows and their totals for a printable register. */

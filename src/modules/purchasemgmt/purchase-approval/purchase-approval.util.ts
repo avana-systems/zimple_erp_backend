@@ -42,3 +42,44 @@ export async function assertApproved(sequelize: Sequelize, businessId: string, d
     details: { code: 'APPROVAL_REQUIRED', purchase_approval_rule_id: rule.id, purchase_approval_request_id: request?.status === 'pending' ? request.id : null },
   });
 }
+
+export type ApprovalState = 'not_required' | 'not_requested' | 'pending' | 'approved' | 'rejected' | 'stale';
+
+export interface ApprovalStatus {
+  /** An active rule covers the amount: posting needs an approved request. */
+  required: boolean;
+  /** not_requested: required, nothing raised yet; stale: approved for a smaller amount than the document now has. */
+  state: ApprovalState;
+  rule: ApprovalRuleRow | null;
+  request: { id: string; status: string; amount: string; decided_at: Date | null; decision_remarks: string | null } | null;
+  /** Posting would pass the approval gate (same test as assertApproved). */
+  can_post: boolean;
+}
+
+/** The approval badge of a document ("Approved" / "Pending approval"); documentId null for an unsaved one. */
+export async function approvalStatus(
+  sequelize: Sequelize,
+  businessId: string,
+  documentType: string,
+  documentId: string | null,
+  amount: string,
+  transaction?: Transaction,
+): Promise<ApprovalStatus> {
+  const rule = await approvalRuleFor(sequelize, businessId, documentType, amount, transaction);
+  const [request] = documentId
+    ? await sequelize.query<{ id: string; status: string; amount: string; decided_at: Date | null; decision_remarks: string | null }>(
+        `SELECT id, status, amount, decided_at, decision_remarks FROM purchasemgmt.purchase_approval_request
+          WHERE business_id = $1 AND document_type = $2 AND document_id = $3 AND status <> 'cancelled' ORDER BY created_at DESC LIMIT 1`,
+        { bind: [businessId, documentType, documentId], type: QueryTypes.SELECT, transaction },
+      )
+    : [];
+
+  if (!rule) return { required: false, state: 'not_required', rule: null, request: request ?? null, can_post: true };
+
+  let state: ApprovalState = 'not_requested';
+
+  if (request?.status === 'approved') state = D(request.amount).gte(amount) ? 'approved' : 'stale';
+  else if (request?.status === 'pending' || request?.status === 'rejected') state = request.status;
+
+  return { required: true, state, rule, request: request ?? null, can_post: state === 'approved' };
+}

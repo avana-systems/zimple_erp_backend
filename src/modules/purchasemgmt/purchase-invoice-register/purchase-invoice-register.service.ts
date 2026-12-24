@@ -18,6 +18,7 @@ import {
   RegisterRepo,
   StockPlanLine,
 } from '../purchase-document/purchase-document.service';
+import { applyOrderPriceTiers } from '../purchase-order-register/purchase-order-tiers.util';
 import { SupplierPaymentService } from '../supplier-payment/supplier-payment.service';
 import { PreviewPurchaseInvoiceRegisterDto } from './purchase-invoice-register.dto';
 import { PURCHASE_ENTRY_NO_PREFIX, PURCHASE_INVOICE_REGISTER_CONFIG, PurchasePaymentMode } from './purchase-invoice-register.interface';
@@ -203,6 +204,16 @@ export class PurchaseInvoiceRegisterService extends PurchaseDocumentService<Purc
 
   /** Bank / cheque: pay the bill now. Advance adjust: settle it from unallocated payments. */
   protected async afterPost(auth: BusinessAuthUser, header: PurchaseInvoiceRegisterModel, transaction: Transaction) {
+    // Billed against an order without a GRN first: apply the order's planned selling tiers now (applied once per order line).
+    if (header.purchase_order_register_id) {
+      const items = await this.sequelize.query<{ item_master_id: string }>(
+        'SELECT DISTINCT item_master_id FROM purchasemgmt.purchase_invoice_register_details WHERE business_id = $1 AND purchase_invoice_register_id = $2',
+        { bind: [header.business_id, header.id], type: QueryTypes.SELECT, transaction },
+      );
+
+      await applyOrderPriceTiers(this.sequelize, auth, header.purchase_order_register_id, items.map((i) => i.item_master_id), transaction);
+    }
+
     if (D(header.net_amount).lte(0)) return;
 
     if (header.payment_mode === 'bank' || header.payment_mode === 'cheque') {

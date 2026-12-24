@@ -64,6 +64,91 @@ export function pickTier<T extends Pick<PriceTierRow, 'min_qty'>>(tiers: T[], qt
   return best;
 }
 
+/** A tier as sent by a screen (item master "Tier Pricing" or a purchase order line). */
+export interface PriceTierInput {
+  min_qty: string;
+  price_basis: PriceBasis;
+  sale_rate?: string;
+  markdown_pct?: string;
+}
+
+/** A rejected tier: message, error code and the offending field (relative to the tier list). */
+export class PriceTierError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly field: string,
+    readonly tierNo: number,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Validates and normalises tiers (sorted by quantity, numbered T1…). Rules: quantities strictly ascending and above
+ * zero; a markdown tier needs an MRP; no rate above MRP; a tier's rate may not be above the one before it (bigger
+ * quantity, same or lower price). Throws PriceTierError.
+ */
+export function normaliseTiers(tiers: PriceTierInput[], mrp: string | null | undefined): Omit<PriceTierRow, 'item_master_id'>[] {
+  const sorted = [...tiers].sort((a, b) => D(a.min_qty).cmp(b.min_qty));
+  const rows: Omit<PriceTierRow, 'item_master_id'>[] = [];
+  let lastRate: string | null = null;
+
+  for (const [i, tier] of sorted.entries()) {
+    const fail = (message: string, code: string, f: string): never => {
+      throw new PriceTierError(message, code, `tiers[${i}].${f}`, i + 1);
+    };
+
+    if (D(tier.min_qty).lte(0)) fail('Tier quantity must be greater than zero', 'INVALID_QTY', 'min_qty');
+    if (i > 0 && D(tier.min_qty).eq(sorted[i - 1].min_qty)) fail(`Two tiers start at quantity ${tier.min_qty}`, 'TIER_DUPLICATE_QTY', 'min_qty');
+
+    if (tier.price_basis === 'sale_rate') {
+      if (!tier.sale_rate || D(tier.sale_rate).lte(0)) fail('Tier sale rate must be greater than zero', 'RATE_REQUIRED', 'sale_rate');
+    } else {
+      if (tier.markdown_pct === undefined || D(tier.markdown_pct).lt(0) || D(tier.markdown_pct).gte(100)) {
+        fail('Markdown must be from 0 to below 100%', 'INVALID_MARKDOWN', 'markdown_pct');
+      }
+      if (!mrp || D(mrp).lte(0)) fail('Set the MRP to price tiers by markdown', 'MRP_REQUIRED', 'markdown_pct');
+    }
+
+    const row = {
+      tier_no: i + 1,
+      min_qty: D(tier.min_qty).toFixed(3),
+      price_basis: tier.price_basis,
+      sale_rate: tier.price_basis === 'sale_rate' ? money(tier.sale_rate!) : null,
+      markdown_pct: tier.price_basis === 'markdown_pct' ? D(tier.markdown_pct!).toFixed(4) : null,
+    };
+    const rate = tierRate(row, mrp);
+
+    if (rate && mrp && D(rate).gt(mrp)) fail(`T${i + 1} rate ${rate} is above MRP ${money(mrp)}`, 'ABOVE_MRP', 'sale_rate');
+    if (rate && lastRate && D(rate).gt(lastRate)) fail(`T${i + 1} rate ${rate} is above T${i} (${lastRate}); larger quantities cannot cost more`, 'TIER_RATE_ORDER', 'sale_rate');
+    lastRate = rate ?? lastRate;
+    rows.push(row);
+  }
+
+  return rows;
+}
+
+/** Replaces all tiers of an item (inside the caller's transaction). Rows must already be normalised. */
+export async function writeItemTiers(
+  sequelize: Sequelize,
+  businessId: string,
+  actorId: string,
+  itemId: string,
+  rows: Omit<PriceTierRow, 'item_master_id'>[],
+  transaction: Transaction,
+): Promise<void> {
+  await sequelize.query('DELETE FROM inventorymgmt.item_price_tier WHERE business_id = $1 AND item_master_id = $2', { bind: [businessId, itemId], transaction });
+
+  for (const r of rows) {
+    await sequelize.query(
+      `INSERT INTO inventorymgmt.item_price_tier (business_id, item_master_id, tier_no, min_qty, price_basis, sale_rate, markdown_pct, created_by, updated_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)`,
+      { bind: [businessId, itemId, r.tier_no, r.min_qty, r.price_basis, r.sale_rate, r.markdown_pct, actorId], transaction },
+    );
+  }
+}
+
 /** Tiers of the given items, by item, in tier order. */
 export async function loadTiers(sequelize: Sequelize, businessId: string, itemIds: string[], transaction?: Transaction): Promise<Map<string, PriceTierRow[]>> {
   const out = new Map<string, PriceTierRow[]>();

@@ -77,8 +77,12 @@ export interface SalesDocumentInput {
 /**
  * Shared engine for quotations, sales orders, proforma invoices and delivery challans (SRD 3.07-3.14).
  * Draft → post → convert (to the next document as a draft) or bill at the POS → cancel.
- * Posting a sales order reserves stock; posting a delivery challan picks lots and moves stock out.
+ * A sales order reserves stock when it is held (saved as draft) and again when it is posted; posting a delivery
+ * challan picks lots and moves stock out.
  */
+
+/** A held (draft) sales order keeps its reservation this many days at most (or to the expected delivery day, if sooner). */
+export const HOLD_RESERVATION_DAYS = 3;
 export abstract class SalesDocumentService {
   protected abstract readonly type: SalesDocType;
 
@@ -142,7 +146,7 @@ export abstract class SalesDocumentService {
     const { id, warnings } = await this.sequelize.transaction(async (t) => {
       const docId = await this.save(auth, null, dto, t);
 
-      return { id: docId, warnings: dto.post ? await this.postInTransaction(auth, docId, t) : [] };
+      return { id: docId, warnings: dto.post ? await this.postInTransaction(auth, docId, t) : await this.holdReservations(auth, docId, t) };
     });
 
     return { ...(await this.getDetail(auth.businessId, id)), warnings };
@@ -155,7 +159,7 @@ export abstract class SalesDocumentService {
       assertDocumentStatus(header as { status: string }, [DocumentStatus.Draft], 'edit');
       await this.save(auth, header, dto, t);
 
-      return dto.post ? this.postInTransaction(auth, id, t) : [];
+      return dto.post ? this.postInTransaction(auth, id, t) : this.holdReservations(auth, id, t);
     });
 
     return { ...(await this.getDetail(auth.businessId, id)), warnings };
@@ -177,26 +181,27 @@ export abstract class SalesDocumentService {
       await this.beforeCancel(auth, h, t);
 
       let result: StockWarning[] = [];
+      let reopenOrderId: string | null = null;
+
+      // Held and confirmed orders both hold stock.
+      if (this.type === 'sales_order') {
+        await this.sequelize.query(
+          `UPDATE inventorymgmt.stock_reservation SET status = 'released', updated_at = now()
+            WHERE business_id = $1 AND source_doc_type = 'sales_order' AND source_doc_id = $2 AND status = 'active'`,
+          { bind: [auth.businessId, id], transaction: t },
+        );
+      }
 
       if (h.status === 'posted') {
-        if (this.type === 'sales_order') {
-          await this.sequelize.query(
-            `UPDATE inventorymgmt.stock_reservation SET status = 'released', updated_at = now()
-              WHERE business_id = $1 AND source_doc_type = 'sales_order' AND source_doc_id = $2 AND status = 'active'`,
-            { bind: [auth.businessId, id], transaction: t },
-          );
-        }
         if (h.stock_posted) {
           ({ warnings: result } = await this.posting.reverseDocument(
             { businessId: auth.businessId, actorId: auth.actorId, movementDate: todayIst(), sourceDocType: 'sales_delivery_challan', sourceDocId: id },
             t,
           ));
         }
-        // A cancelled delivery challan gives the goods back to the order it delivered.
+        // A cancelled delivery challan gives the goods back to the order it delivered (once it is cancelled, below).
         if (this.type === 'sales_delivery_challan') {
-          const orderId = await this.sales.rootOrderId(auth.businessId, h.source_doc_type as string | null, h.source_doc_id as string | null, t);
-
-          if (orderId) await this.sales.reopenOrderReservations(auth.businessId, orderId, t);
+          reopenOrderId = await this.sales.rootOrderId(auth.businessId, h.source_doc_type as string | null, h.source_doc_id as string | null, t);
         }
       }
 
@@ -214,6 +219,7 @@ export abstract class SalesDocumentService {
           WHERE business_id = $1 AND id = $2`,
         { bind: [auth.businessId, id, auth.actorId, dto.cancel_reason], transaction: t },
       );
+      if (reopenOrderId) await this.sales.reopenOrderReservations(auth.businessId, reopenOrderId, t);
 
       return result;
     });
@@ -511,8 +517,9 @@ export abstract class SalesDocumentService {
 
     let warnings: SalesDocWarning[] = [];
     let stockPosted = false;
+    let fulfilOrderId: string | null = null;
 
-    if (this.type === 'sales_order') warnings = await this.reserve(auth, h, location.id, lines, t);
+    if (this.type === 'sales_order') warnings = await this.reserve(auth, h, location.id, lines, false, t);
 
     if (this.type === 'sales_delivery_challan') {
       // Pick lots now (stock may have changed since the draft), then move stock out.
@@ -564,10 +571,8 @@ export abstract class SalesDocumentService {
       warnings = result.warnings;
       stockPosted = result.movements.some((m) => m.item_child_barcode_id);
 
-      // The goods the order was holding have now left.
-      const orderId = await this.sales.rootOrderId(auth.businessId, h.source_doc_type as string | null, h.source_doc_id as string | null, t);
-
-      if (orderId) await this.sales.fulfilOrderReservations(auth.businessId, orderId, t);
+      // The goods the order was holding have now left (counted once the challan is posted, below).
+      fulfilOrderId = await this.sales.rootOrderId(auth.businessId, h.source_doc_type as string | null, h.source_doc_id as string | null, t);
     }
 
     await this.sequelize.query(
@@ -575,18 +580,38 @@ export abstract class SalesDocumentService {
         WHERE business_id = $1 AND id = $2`,
       { bind: [auth.businessId, id, auth.actorId, stockPosted], transaction: t },
     );
+    if (fulfilOrderId) await this.sales.fulfilOrderReservations(auth.businessId, fulfilOrderId, t);
 
     return [...warnings, ...(await this.afterPost(auth, h, t))];
   }
 
   /**
-   * "Stock Reserved": each stock-tracked line reserves what is still free at the location (on hand − other active
+   * "Stock Reserved on Save" for a held (draft) order: reserves what is free now, so the goods are kept while the
+   * order is parked. Lapses at the end of the expected delivery day or HOLD_RESERVATION_DAYS from today, whichever
+   * is sooner. Other document types reserve nothing on save.
+   */
+  protected async holdReservations(auth: BusinessAuthUser, id: string, t: Transaction): Promise<SalesDocWarning[]> {
+    if (this.type !== 'sales_order') return [];
+
+    const h = await this.header(auth.businessId, id, t);
+    const lines = await this.sequelize.query<Row>(`SELECT * FROM ${this.table}_details WHERE business_id = $1 AND ${this.cfg.table}_id = $2 ORDER BY line_no`, {
+      bind: [auth.businessId, id],
+      type: QueryTypes.SELECT,
+      transaction: t,
+    });
+
+    return this.reserve(auth, h, h.location_master_id as string, lines, true, t);
+  }
+
+  /**
+   * "Stock Reserved": first drops the order's own live reservations (a held order is re-reserved on every save, and
+   * again on confirm, since its lines are rewritten and stock may have changed); then each stock-tracked line reserves what is still free at the location (on hand − other active
    * reservations), never more, so availability cannot go negative. A line that cannot be covered in full is a
    * backorder: it reserves the part in stock and is reported as RESERVATION_SHORT. Reservations lapse at the end of
-   * the expected delivery date (IST). Items are locked one by one in a fixed order so two orders cannot both take
+   * the expected delivery date (IST) once confirmed; a hold lapses sooner (see holdReservations). Items are locked one by one in a fixed order so two orders cannot both take
    * the last units.
    */
-  private async reserve(auth: BusinessAuthUser, h: Row, locationId: string, lines: Row[], t: Transaction): Promise<SalesDocWarning[]> {
+  private async reserve(auth: BusinessAuthUser, h: Row, locationId: string, lines: Row[], hold: boolean, t: Transaction): Promise<SalesDocWarning[]> {
     const facts = await this.sequelize.query<{ id: string; item_name: string; tracked: boolean }>(
       `SELECT im.id, im.item_name, (it.is_stock_tracked AND im.item_structure <> 'bundle') AS tracked
          FROM inventorymgmt.item_master im JOIN inventorymgmt.item_type it ON it.business_id = im.business_id AND it.id = im.item_type_id
@@ -600,6 +625,16 @@ export abstract class SalesDocumentService {
       await this.sequelize.query('SELECT pg_advisory_xact_lock(hashtext($1))', { bind: [`reserve:${auth.businessId}:${locationId}:${itemId}`], type: QueryTypes.SELECT, transaction: t });
     }
 
+    // Superseded reservations of this order (its lines are rewritten on every save); cancelled ones stay as 'released'.
+    await this.sequelize.query(
+      `DELETE FROM inventorymgmt.stock_reservation WHERE business_id = $1 AND source_doc_type = 'sales_order' AND source_doc_id = $2 AND status IN ('active', 'expired')`,
+      { bind: [auth.businessId, h.id], transaction: t },
+    );
+
+    const delivery = (h.expected_delivery_date as string | null) ?? null;
+    const holdLimit = new Date(Date.parse(`${todayIst()}T00:00:00Z`) + HOLD_RESERVATION_DAYS * 86_400_000).toISOString().slice(0, 10);
+    // Last day the reservation covers (it lapses at the end of it, IST); null = until billed or cancelled.
+    const lastDay = hold ? (delivery && delivery < holdLimit ? delivery : holdLimit) : delivery;
     const avail = await this.sales.availability(auth.businessId, locationId, trackedIds, h.id as string, t);
     const free = new Map(trackedIds.map((i) => [i, Decimal.max(D(avail.get(i)?.available), 0)]));
     const warnings: SalesDocWarning[] = [];
@@ -629,7 +664,7 @@ export abstract class SalesDocumentService {
       await this.sequelize.query(
         `INSERT INTO inventorymgmt.stock_reservation (business_id, location_master_id, item_master_id, item_child_barcode_id, reserved_qty, source_doc_type, source_doc_id, source_line_id, expires_at, created_by)
          VALUES ($1, $2, $3, $4, $5, 'sales_order', $6, $7, CASE WHEN $8::date IS NULL THEN NULL ELSE (($8::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata') END, $9)`,
-        { bind: [auth.businessId, locationId, itemId, l.item_child_barcode_id ?? null, take.toFixed(3), h.id, l.id, h.expected_delivery_date ?? null, auth.actorId], transaction: t },
+        { bind: [auth.businessId, locationId, itemId, l.item_child_barcode_id ?? null, take.toFixed(3), h.id, l.id, lastDay, auth.actorId], transaction: t },
       );
     }
 

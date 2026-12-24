@@ -19,7 +19,9 @@ import { StockPostingService } from '../../inventorymgmt/stock-register/stock-po
 import { PostingLocation, PostingYear } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockMovementInput, StockWarning } from '../../inventorymgmt/stock-register/stock-register.interface';
 import { SalesPaymentDto, SalesRegisterQueryDto } from '../sales-document/sales-document.dto';
+import { SalesAdvanceService } from '../sales-document/sales-advance.service';
 import { BuiltLine, CustomerRow, SalesContextService, SalesLineRequest, SalesSettingRow } from '../sales-document/sales-context.service';
+import { orderLineFulfilmentSql } from '../sales-document/order-fulfilment.util';
 import { addLineDiscount, lineNet, PricedRow } from '../sales-document/sales-pricing.util';
 import { allocate, applyItemSchemes, bestBillScheme, couponDiscount, SchemeLine, SchemeRule } from '../sales-scheme/sales-scheme.engine';
 import { pricingMoment, SalesSchemeService } from '../sales-scheme/sales-scheme.service';
@@ -125,6 +127,7 @@ export class SalesRegisterService {
     private readonly loyalty: CustomerLoyaltyService,
     private readonly schemes: SalesSchemeService,
     private readonly sequelize: Sequelize,
+    private readonly advances: SalesAdvanceService,
   ) {}
 
   // ---------------------------------------------------------------- reads
@@ -561,12 +564,23 @@ export class SalesRegisterService {
       );
       await this.loyalty.reverseForBill(auth, id, transaction);
 
+      await bill.update(
+        { status: 'cancelled', cancelled_at: new Date(), cancelled_by: auth.actorId, cancel_reason: dto.cancel_reason, updated_by: auth.actorId },
+        { transaction },
+      );
+
       if (bill.source_doc_type && bill.source_doc_id) {
         const source = SALES_SOURCE_TABLE[bill.source_doc_type];
 
+        // The source points at its latest bill still posted (an order billed in parts), or at nothing.
         await this.sequelize.query(
-          `UPDATE salesmgmt.${source.table} SET converted_doc_type = NULL, converted_doc_id = NULL, updated_at = now() WHERE business_id = $1 AND id = $2`,
-          { bind: [auth.businessId, bill.source_doc_id], transaction },
+          `UPDATE salesmgmt.${source.table} h
+              SET converted_doc_type = CASE WHEN b.id IS NULL THEN NULL ELSE 'sales_register' END, converted_doc_id = b.id, updated_at = now()
+             FROM (SELECT (SELECT s.id FROM salesmgmt.sales_register s
+                            WHERE s.business_id = $1 AND s.source_doc_type = $3 AND s.source_doc_id = $2 AND s.status = 'posted' AND s.id <> $4
+                            ORDER BY s.created_at DESC LIMIT 1) AS id) b
+            WHERE h.business_id = $1 AND h.id = $2`,
+          { bind: [auth.businessId, bill.source_doc_id, bill.source_doc_type, id], transaction },
         );
         // Goods go back to the order — unless a delivery challan (still posted) delivered them.
         if (bill.source_doc_type !== 'sales_delivery_challan') {
@@ -583,11 +597,6 @@ export class SalesRegisterService {
           { bind: [auth.businessId, id], transaction },
         );
       }
-
-      await bill.update(
-        { status: 'cancelled', cancelled_at: new Date(), cancelled_by: auth.actorId, cancel_reason: dto.cancel_reason, updated_by: auth.actorId },
-        { transaction },
-      );
 
       return result;
     });
@@ -647,17 +656,30 @@ export class SalesRegisterService {
     // Source document (order / challan / proforma / quotation) being billed.
     let source: PricedBill['source'] = null;
     const sourceLines = new Map<string, { item_master_id: string; item_child_barcode_id: string | null; item_qty: string; item_sale_rate: string; discount_pct: string }>();
+    /** Order line → qty not yet billed (billing a sales order). */
+    const orderBalance = new Map<string, Decimal>();
 
     if (dto.source_doc_type && dto.source_doc_id) {
       const meta = SALES_SOURCE_TABLE[dto.source_doc_type];
-      const [row] = await this.sequelize.query<{ id: string; status: string; customer_master_id: string | null; stock_posted: boolean; converted_doc_id: string | null; location_master_id: string }>(
-        `SELECT id, status, customer_master_id, stock_posted, converted_doc_id, location_master_id FROM salesmgmt.${meta.table} WHERE business_id = $1 AND id = $2 FOR UPDATE`,
+      const [row] = await this.sequelize.query<{
+        id: string;
+        status: string;
+        customer_master_id: string | null;
+        stock_posted: boolean;
+        converted_doc_type: string | null;
+        converted_doc_id: string | null;
+        location_master_id: string;
+      }>(
+        `SELECT id, status, customer_master_id, stock_posted, converted_doc_type, converted_doc_id, location_master_id FROM salesmgmt.${meta.table} WHERE business_id = $1 AND id = $2 FOR UPDATE`,
         { bind: [auth.businessId, dto.source_doc_id], type: QueryTypes.SELECT, transaction },
       );
 
       if (!row) throw new BadRequestException({ message: `${meta.label} not found`, details: { code: 'LINKED_DOCUMENT_NOT_FOUND' } });
       if (row.status !== 'posted') throw new BadRequestException({ message: `${meta.label} must be posted before billing`, details: { code: 'LINKED_DOCUMENT_NOT_POSTED' } });
-      if (row.converted_doc_id) throw new ConflictException({ message: `${meta.label} is already converted`, details: { code: 'ALREADY_CONVERTED' } });
+      // An order can be billed in parts: a bill already made from it leaves the balance billable (capped per line below).
+      const balanceBilling = dto.source_doc_type === 'sales_order' && row.converted_doc_type === 'sales_register';
+
+      if (row.converted_doc_id && !balanceBilling) throw new ConflictException({ message: `${meta.label} is already converted`, details: { code: 'ALREADY_CONVERTED' } });
       if (row.location_master_id !== location.id) throw new BadRequestException({ message: `${meta.label} belongs to another location`, details: { code: 'LOCATION_MISMATCH' } });
 
       source = { ...row, type: dto.source_doc_type };
@@ -668,6 +690,19 @@ export class SalesRegisterService {
       );
 
       for (const l of lines) sourceLines.set(l.id, l);
+
+      if (dto.source_doc_type === 'sales_order') {
+        const fulfilment = await this.sequelize.query<{ order_line_id: string; item_qty: string; billed_qty: string }>(orderLineFulfilmentSql('o.id = $2'), {
+          bind: [auth.businessId, row.id],
+          type: QueryTypes.SELECT,
+          transaction,
+        });
+
+        for (const f of fulfilment) orderBalance.set(f.order_line_id, D(f.item_qty).minus(f.billed_qty));
+        if (balanceBilling && ![...orderBalance.values()].some((v) => v.gt(0))) {
+          throw new ConflictException({ message: 'The order is fully invoiced', details: { code: 'ORDER_FULLY_INVOICED' } });
+        }
+      }
     }
 
     const customerId = dto.customer_master_id ?? source?.customer_master_id ?? null;
@@ -720,6 +755,28 @@ export class SalesRegisterService {
     });
 
     for (const b of built) Object.assign(b.row, { scheme_discount_amount: '0.00', sales_scheme_id: null, scheme_label: null, bill_discount_amount: '0.00' });
+
+    // A bill takes at most the unbilled balance of each order line (extra goods go on lines of their own).
+    if (orderBalance.size) {
+      const taken = new Map<string, Decimal>();
+
+      requests.forEach((r, i) => {
+        if (r.source_line_id) taken.set(r.source_line_id, (taken.get(r.source_line_id) ?? D(0)).plus(built[i].row.item_qty as string));
+      });
+      for (const [lineId, q] of taken) {
+        const left = orderBalance.get(lineId) ?? D(0);
+
+        if (q.gt(left)) {
+          const error = new BadRequestException({
+            message: `Order line ${requests.findIndex((r) => r.source_line_id === lineId) + 1}: ${q.toFixed(3)} is more than the ${Decimal.max(left, 0).toFixed(3)} still to invoice`,
+            details: { code: 'ORDER_QTY_EXCEEDED', source_line_id: lineId, balance_qty: Decimal.max(left, 0).toFixed(3) },
+          });
+
+          if (mode === 'save') throw error;
+          report(error);
+        }
+      }
+    }
 
     // Item facts schemes match on, and what the cart shows (name, HSN, unit, batch, expiry).
     const itemIds = [...new Set(built.map((b) => b.row.item_master_id as string))];
@@ -1166,16 +1223,18 @@ export class SalesRegisterService {
 
     if (!source || !customerId) return none;
 
-    const orderId = await this.sales.rootOrderId(businessId, source.type, source.id, transaction);
+    // The order behind the bill holds the advances; a standalone proforma holds its own.
+    const holder = await this.advances.holderFor(businessId, source.type, source.id, transaction);
 
-    if (!orderId) return none;
+    if (!holder) return none;
 
+    const w = this.advances.holderSql(holder, 2);
     const open = await this.sequelize.query<{ id: string; receipt_no: string; mode_of_payment_id: string; mop_account_id: string | null; balance: string }>(
-      `SELECT id, receipt_no, mode_of_payment_id, mop_account_id, (amount - adjusted_amount - refunded_amount)::text AS balance
-         FROM salesmgmt.sales_order_advance
-        WHERE business_id = $1 AND sales_order_register_id = $2 AND customer_master_id = $3 AND status = 'received' AND amount - adjusted_amount - refunded_amount > 0
-        ORDER BY created_at${lock ? ' FOR UPDATE' : ''}`,
-      { bind: [businessId, orderId, customerId], type: QueryTypes.SELECT, transaction },
+      `SELECT a.id, a.receipt_no, a.mode_of_payment_id, a.mop_account_id, (a.amount - a.adjusted_amount - a.refunded_amount)::text AS balance
+         FROM salesmgmt.sales_order_advance a
+        WHERE a.business_id = $1 AND ${w.sql} AND a.customer_master_id = $3 AND a.status = 'received' AND a.amount - a.adjusted_amount - a.refunded_amount > 0
+        ORDER BY a.created_at${lock ? ' FOR UPDATE' : ''}`,
+      { bind: [businessId, w.bind, customerId], type: QueryTypes.SELECT, transaction },
     );
     const rows: AdvancePlan['rows'] = [];
     let left = total;

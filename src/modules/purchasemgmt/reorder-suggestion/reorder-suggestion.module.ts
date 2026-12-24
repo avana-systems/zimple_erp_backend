@@ -7,5 +7,6 @@ import { ReorderSuggestionService } from './reorder-suggestion.service';
   imports: [PurchaseOrderRegisterModule],
   controllers: [ReorderSuggestionController],
   providers: [ReorderSuggestionService],
+  exports: [ReorderSuggestionService],
 })
 export class ReorderSuggestionModule {}

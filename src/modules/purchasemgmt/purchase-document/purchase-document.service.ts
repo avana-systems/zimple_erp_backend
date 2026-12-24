@@ -7,6 +7,7 @@ import { PaginationResponse } from '../../../common/dto/pagination-response.dto'
 import { nextBusinessCode } from '../../../common/utils/business-code.util';
 import { assertDocumentStatus, DocumentStatus, todayIst } from '../../../common/utils/document-status.util';
 import { D, money, qty, rate4 } from '../../../common/utils/money.util';
+import { inRolledBackTransaction } from '../../../common/utils/transaction.util';
 import { AccountsMasterModel } from '../../accounts/accounts-master/accounts-master.model';
 import { AccountsMasterService } from '../../accounts/accounts-master/accounts-master.service';
 import { PostingContextService, PostingLocation, PostingYear } from '../../inventorymgmt/stock-register/posting-context.service';
@@ -84,7 +85,7 @@ export interface ComputedDocument {
 /** Body of create / replace: the register's DTO (header fields + lines). */
 export type PurchaseDocumentInput = PurchaseDocumentBaseDto & { lines: PurchaseLineBaseDto[] };
 
-type DocumentDto = PurchaseDocumentBaseDto & { lines: PurchaseLotLineBaseDto[] } & Row;
+export type DocumentDto = PurchaseDocumentBaseDto & { lines: PurchaseLotLineBaseDto[] } & Row;
 
 /**
  * Shared engine for purchase orders, challans, invoices and returns (SRD §3.4, client Purchase*Register).
@@ -223,7 +224,8 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
   async preview(auth: BusinessAuthUser, input: PurchaseDocumentInput, existingId: string | null = null) {
     const dto = input as unknown as DocumentDto;
 
-    return this.sequelize.transaction(async (transaction) => {
+    // Writes nothing: rolled back, and re-run if the connection dies (common/utils/transaction.util).
+    return inRolledBackTransaction(this.sequelize, async (transaction) => {
       const doc = await this.compute(auth, existingId, dto, transaction);
       const extras = await this.previewExtras(doc, dto);
       const batchChecks = this.receivesLots
@@ -678,6 +680,19 @@ export abstract class PurchaseDocumentService<H extends PurchaseHeaderBaseModel,
     );
 
     return `${this.config.numberPrefix}/${ctx.year.fy_label}/${String(next).padStart(5, '0')}`;
+  }
+
+  /**
+   * Number the next new document of the year will get from generateNo, not reserved ("PO/2026-27/00042 (Draft)").
+   * Same count as generateNo, so it can move on if another document is saved first.
+   */
+  async peekNo(businessId: string, financialYearId: string, fyLabel: string): Promise<string> {
+    const [{ next }] = await this.sequelize.query<{ next: number }>(
+      `SELECT count(*)::int + 1 AS next FROM purchasemgmt.${this.config.reg} WHERE business_id = $1 AND financial_year_id = $2`,
+      { bind: [businessId, financialYearId], type: QueryTypes.SELECT },
+    );
+
+    return `${this.config.numberPrefix}/${fyLabel}/${String(next).padStart(5, '0')}`;
   }
 
   /** Loads a posted source document of the same supplier for linking. */

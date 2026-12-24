@@ -2,11 +2,9 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { QueryTypes, Transaction } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
-import { D, money, qty } from '../../../common/utils/money.util';
+import { money } from '../../../common/utils/money.util';
 import { ReplacePriceTiersDto } from './item-price-tier.dto';
-import { loadTiers, PriceTierRow, priceTier, tierRate } from './item-price-tier.util';
-
-const bad = (message: string, code: string, extra: Record<string, unknown> = {}) => new BadRequestException({ message, details: { code, ...extra } });
+import { loadTiers, normaliseTiers, PriceTierError, priceTier, writeItemTiers } from './item-price-tier.util';
 
 /** "Tier Pricing" of an item: quantity breaks priced by rate or by markdown off MRP. */
 @Injectable()
@@ -26,56 +24,20 @@ export class ItemPriceTierService {
     };
   }
 
-  /**
-   * Replaces the tiers. Rules: quantities strictly ascending and above zero; a markdown tier needs an item MRP;
-   * a tier's rate may not be above the one before it (bigger quantity, same or lower price).
-   */
+  /** Replaces the tiers (rules: normaliseTiers). */
   async replace(auth: BusinessAuthUser, itemId: string, dto: ReplacePriceTiersDto) {
     await this.sequelize.transaction(async (t) => {
       const item = await this.item(auth.businessId, itemId, t, true);
-      const sorted = [...dto.tiers].sort((a, b) => D(a.min_qty).cmp(b.min_qty));
-      const rows: Omit<PriceTierRow, 'item_master_id'>[] = [];
-      let lastRate: string | null = null;
+      let rows;
 
-      for (const [i, tier] of sorted.entries()) {
-        const field = (f: string) => ({ field: `tiers[${i}].${f}`, tier_no: i + 1 });
-
-        if (D(tier.min_qty).lte(0)) throw bad('Tier quantity must be greater than zero', 'INVALID_QTY', field('min_qty'));
-        if (i > 0 && D(tier.min_qty).eq(sorted[i - 1].min_qty)) throw bad(`Two tiers start at quantity ${tier.min_qty}`, 'TIER_DUPLICATE_QTY', field('min_qty'));
-
-        if (tier.price_basis === 'sale_rate') {
-          if (!tier.sale_rate || D(tier.sale_rate).lte(0)) throw bad('Tier sale rate must be greater than zero', 'RATE_REQUIRED', field('sale_rate'));
-        } else {
-          if (tier.markdown_pct === undefined || D(tier.markdown_pct).lt(0) || D(tier.markdown_pct).gte(100)) {
-            throw bad('Markdown must be from 0 to below 100%', 'INVALID_MARKDOWN', field('markdown_pct'));
-          }
-          if (!item.item_default_mrp || D(item.item_default_mrp).lte(0)) throw bad('Set the item MRP to price tiers by markdown', 'MRP_REQUIRED', field('markdown_pct'));
-        }
-
-        const row = {
-          tier_no: i + 1,
-          min_qty: qty(tier.min_qty),
-          price_basis: tier.price_basis,
-          sale_rate: tier.price_basis === 'sale_rate' ? money(tier.sale_rate) : null,
-          markdown_pct: tier.price_basis === 'markdown_pct' ? D(tier.markdown_pct!).toFixed(4) : null,
-        };
-        const rate = tierRate(row, item.item_default_mrp);
-
-        if (rate && item.item_default_mrp && D(rate).gt(item.item_default_mrp)) throw bad(`T${i + 1} rate ${rate} is above MRP ${money(item.item_default_mrp)}`, 'ABOVE_MRP', field('sale_rate'));
-        if (rate && lastRate && D(rate).gt(lastRate)) throw bad(`T${i + 1} rate ${rate} is above T${i} (${lastRate}); larger quantities cannot cost more`, 'TIER_RATE_ORDER', field('sale_rate'));
-        lastRate = rate ?? lastRate;
-        rows.push(row);
+      try {
+        rows = normaliseTiers(dto.tiers, item.item_default_mrp);
+      } catch (error) {
+        if (!(error instanceof PriceTierError)) throw error;
+        throw new BadRequestException({ message: error.message, details: { code: error.code, field: error.field, tier_no: error.tierNo } });
       }
 
-      await this.sequelize.query('DELETE FROM inventorymgmt.item_price_tier WHERE business_id = $1 AND item_master_id = $2', { bind: [auth.businessId, itemId], transaction: t });
-
-      for (const r of rows) {
-        await this.sequelize.query(
-          `INSERT INTO inventorymgmt.item_price_tier (business_id, item_master_id, tier_no, min_qty, price_basis, sale_rate, markdown_pct, created_by, updated_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)`,
-          { bind: [auth.businessId, itemId, r.tier_no, r.min_qty, r.price_basis, r.sale_rate, r.markdown_pct, auth.actorId], transaction: t },
-        );
-      }
+      await writeItemTiers(this.sequelize, auth.businessId, auth.actorId, itemId, rows, t);
     });
 
     return this.get(auth.businessId, itemId);
