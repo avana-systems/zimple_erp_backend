@@ -29,6 +29,25 @@ export class ModeOfPaymentModel extends BusinessBaseModel<IModeOfPayment, IModeO
   @Column({ type: DataType.UUID, allowNull: true })
   declare mop_commission_ledger_id: string | null;
 
+  @Column({ type: DataType.STRING(100), allowNull: true })
+  declare mop_bank_name: string | null;
+
+  @Column({ type: DataType.STRING(120), allowNull: true })
+  declare mop_bank_account_name: string | null;
+
+  @Column({ type: DataType.STRING(34), allowNull: true })
+  declare mop_bank_account_no: string | null;
+
+  @Column({ type: DataType.STRING(11), allowNull: true })
+  declare mop_bank_ifsc: string | null;
+
+  @Column({ type: DataType.STRING(100), allowNull: true })
+  declare mop_bank_branch: string | null;
+
+  @Default(false)
+  @Column({ type: DataType.BOOLEAN, allowNull: false })
+  declare mop_print_on_documents: boolean;
+
   @Default(true)
   @Column({ type: DataType.BOOLEAN, allowNull: false })
   declare is_active: boolean;

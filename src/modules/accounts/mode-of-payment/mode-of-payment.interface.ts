@@ -9,6 +9,12 @@ export interface IModeOfPayment {
   mop_commission_rate: string | null;
   mop_upi_vpa: string | null;
   mop_upi_payee_name: string | null;
+  mop_bank_name: string | null;
+  mop_bank_account_name: string | null;
+  mop_bank_account_no: string | null;
+  mop_bank_ifsc: string | null;
+  mop_bank_branch: string | null;
+  mop_print_on_documents: boolean;
   mop_commission_ledger_id: string | null;
   is_active: boolean;
   created_by: string | null;

@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
-import { IsDateString, IsIn, IsInt, IsNotEmpty, IsNumberString, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import { IsBoolean, IsDateString, IsIn, IsInt, IsNotEmpty, IsNumberString, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 
 export class CloseDayDto {
   @ApiProperty({ format: 'uuid' })
@@ -61,4 +61,13 @@ export class DayEndQueryDto {
   @Min(1)
   @Max(200)
   pageSize: number = 50;
+}
+
+/** Z-report of a closed shift is served from its archive; live = true recomputes it and flags drift from the archive. */
+export class ZReportQueryDto {
+  @ApiPropertyOptional({ description: 'Recompute instead of serving the archived Z-report', default: false })
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  @IsBoolean()
+  live?: boolean;
 }

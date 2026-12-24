@@ -1,4 +1,4 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, StreamableFile } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
 import { QueryTypes, Transaction } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
@@ -6,6 +6,7 @@ import { ActorPermissionService } from '../../../common/auth/actor-permission.se
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { nextBusinessCode } from '../../../common/utils/business-code.util';
 import { D, money } from '../../../common/utils/money.util';
+import { csvFile } from '../../../common/utils/register.util';
 import { SqlWhere, sqlPage } from '../../../common/utils/sql-page.util';
 import { PostingContextService } from '../../inventorymgmt/stock-register/posting-context.service';
 import { SubmitShiftCloseDto } from '../cashier-shift/cashier-shift.dto';
@@ -15,9 +16,15 @@ import { DayEndClosingModel } from './day-end-closing.model';
 
 type Row = Record<string, unknown>;
 
+/** matched | short | excess, or not_declared while nothing was counted / declared. */
+const tenderStatus = (difference: string | null) => (difference === null ? 'not_declared' : D(difference).isZero() ? 'matched' : D(difference).isNegative() ? 'short' : 'excess');
+const STATUS_LABEL: Record<string, string> = { matched: 'Matched', short: 'Short', excess: 'Excess', not_declared: 'Not declared' };
+
 /** Day-end closing (SRD 3.18), the day-end report (SRD 3.19), Submit & Close Day and the till Z-report. */
 @Injectable()
 export class DayEndClosingService {
+  private readonly logger = new Logger(DayEndClosingService.name);
+
   constructor(
     @InjectModel(DayEndClosingModel) private readonly closings: typeof DayEndClosingModel,
     private readonly context: PostingContextService,
@@ -143,17 +150,133 @@ export class DayEndClosingService {
       return { requested: true, closed: true, day_end_closing_id: day.id, cash_expected: day.cash_expected, cash_counted: day.cash_counted, cash_difference: day.cash_difference };
     });
 
+    // "Z-Report Archived": the Z-report as it stands at close (a failure here does not undo the close; it is archived on first view).
+    await this.zReport(auth.businessId, shiftId).catch((e: Error) => this.logger.warn(`Z-report of shift ${shiftId} not archived at close: ${e.message}`));
+
     return { closing: await this.shifts.closing(auth.businessId, shiftId), day_close: dayClose };
+  }
+
+  /**
+   * Day End Report (Z-Report) of one till. Open shift: live X-report. Closed shift: the archived Z-report (archived on
+   * first generation after close); live = true recomputes it and reports whether it still matches the archive.
+   */
+  async zReport(businessId: string, shiftId: string, opts: { live?: boolean } = {}): Promise<Row> {
+    const [stored] = await this.sequelize.query<{ status: string; z_report_snapshot: Row | null; z_report_archived_at: Date | null }>(
+      'SELECT status, z_report_snapshot, z_report_archived_at FROM salesmgmt.cashier_shift WHERE business_id = $1 AND id = $2',
+      { bind: [businessId, shiftId], type: QueryTypes.SELECT },
+    );
+
+    if (!stored) throw new NotFoundException({ message: 'Shift not found', details: { code: 'SHIFT_NOT_FOUND' } });
+    if (stored.status === 'closed' && stored.z_report_snapshot && !opts.live) {
+      return { ...stored.z_report_snapshot, archived: true, archived_at: stored.z_report_archived_at };
+    }
+
+    const report = await this.buildZReport(businessId, shiftId);
+
+    if (stored.status !== 'closed') return { ...report, archived: false, archived_at: null };
+
+    if (!stored.z_report_snapshot) {
+      // First Z-report after close: archive it (a concurrent first view keeps whichever was written first).
+      const [row] = await this.sequelize.query<{ z_report_snapshot: Row; z_report_archived_at: Date }>(
+        `UPDATE salesmgmt.cashier_shift SET z_report_snapshot = COALESCE(z_report_snapshot, $3::jsonb), z_report_archived_at = COALESCE(z_report_archived_at, now())
+          WHERE business_id = $1 AND id = $2 RETURNING z_report_snapshot, z_report_archived_at`,
+        { bind: [businessId, shiftId, JSON.stringify(report)], type: QueryTypes.SELECT },
+      );
+
+      return { ...row.z_report_snapshot, archived: true, archived_at: row.z_report_archived_at };
+    }
+
+    // live on an archived Z-report: say whether anything moved since it was archived.
+    const key = (r: Row) => JSON.stringify([r.kpis, r.tender_reconciliation, r.gst_summary]);
+
+    return { ...report, archived: false, archived_at: stored.z_report_archived_at, differs_from_archive: key(report) !== key(stored.z_report_snapshot) };
+  }
+
+  /** "Export Excel": the Z-report as CSV sections (summary, tender reconciliation, GST by rate, audit). */
+  async zReportCsv(businessId: string, shiftId: string, opts: { live?: boolean } = {}): Promise<StreamableFile> {
+    const z = (await this.zReport(businessId, shiftId, opts)) as Row & {
+      kpis: Row;
+      tender_reconciliation: { rows: Row[]; totals: Row };
+      gst_summary: Row;
+      tax_by_rate: Row[];
+      audit: Row;
+      shift: Row & { counter: Row; cashier: Row };
+    };
+    const k = z.kpis;
+    const blank: unknown[] = [];
+    const rows: unknown[][] = [
+      ['Report', `${z.report_type}-Report #${z.z_number}`, z.archived ? `Archived ${new Date(z.archived_at as string).toISOString()}` : 'Live'],
+      ['Business date', z.shift.business_date],
+      ['Shift', `${z.shift.shift_label ?? ''} (${z.shift.counter?.counter_name ?? ''})`],
+      ['Cashier', z.shift.cashier?.name ?? ''],
+      blank,
+      ['Net day sales', k.net_day_sales],
+      ['Invoices', k.invoices_count],
+      ['Returns', k.returns_count, k.returns_total],
+      ['Total expected tenders', k.total_expected_tenders],
+      ['Opening float', k.opening_float],
+      ['Total declared / counted', k.total_declared ?? ''],
+      ['Net tender difference', k.net_difference ?? '', k.difference_label],
+      blank,
+      ['Tender / payment mode', 'Txns', 'System expected', 'Actual declared', 'Difference', 'Status'],
+      ...z.tender_reconciliation.rows.map((r) => [r.label, r.txns, r.expected_amount, r.declared_amount ?? '', r.difference_amount ?? '', r.status_label]),
+      ['Total', z.tender_reconciliation.totals.txns, z.tender_reconciliation.totals.expected_amount, z.tender_reconciliation.totals.declared_amount ?? '', z.tender_reconciliation.totals.difference_amount ?? ''],
+      blank,
+      ['GST rate %', 'Taxable', 'CGST', 'SGST', 'IGST', 'Cess'],
+      ...z.tax_by_rate.map((t) => [t.gst_rate, t.taxable_value, t.cgst, t.sgst, t.igst, t.cess]),
+      ['Net of returns', z.gst_summary.taxable_amount, z.gst_summary.cgst_amount, z.gst_summary.sgst_amount, z.gst_summary.igst_amount, z.gst_summary.cess_amount],
+      blank,
+      ['Closed at', z.audit.closed_at ?? ''],
+      ['Closed by', z.audit.closed_by_name ?? ''],
+      ['Next day opening float', z.audit.next_day_opening_float ?? ''],
+      ['Notes', z.audit.note ?? ''],
+    ];
+
+    return csvFile(['Day End Report (Z-Report)', '', '', '', '', ''], rows, `z-report-${z.shift.business_date}-${String(z.z_number)}.csv`);
   }
 
   /**
    * "Preview Z-Report" for one till: X-report while the shift is open, Z-report once closed. Bills, voids and returns
    * of the shift, discounts, GST by rate, tenders that passed through the till, Khata credit and the drawer card.
    */
-  async zReport(businessId: string, shiftId: string) {
+  private async buildZReport(businessId: string, shiftId: string): Promise<Row> {
     const closing = await this.shifts.closing(businessId, shiftId);
     const bind = [businessId, shiftId];
     const q = <T extends object>(sql: string) => this.sequelize.query<T>(sql, { bind, type: QueryTypes.SELECT });
+    const [txnRows, [gst], [closer]] = await Promise.all([
+      // TXNS per payment mode: bills paid with it, advances taken and refunds paid out with it through this till.
+      q<{ mode_of_payment_id: string; txns: number }>(
+        `SELECT mode_of_payment_id, sum(n)::int AS txns FROM (
+           SELECT m.mode_of_payment_id, count(DISTINCT m.sales_register_id) AS n
+             FROM salesmgmt.sales_register_mop m JOIN salesmgmt.sales_register s ON s.business_id = m.business_id AND s.id = m.sales_register_id
+            WHERE m.business_id = $1 AND m.cashier_shift_id = $2 AND s.status = 'posted' GROUP BY 1
+           UNION ALL
+           SELECT a.mode_of_payment_id, count(*) FROM salesmgmt.sales_order_advance a WHERE a.business_id = $1 AND a.cashier_shift_id = $2 GROUP BY 1
+           UNION ALL
+           SELECT a.mode_of_payment_id, count(*) FROM salesmgmt.sales_order_advance a WHERE a.business_id = $1 AND a.refund_shift_id = $2 AND a.refunded_amount > 0 GROUP BY 1
+           UNION ALL
+           SELECT r.mode_of_payment_id, count(DISTINCT r.sales_return_register_id)
+             FROM salesmgmt.sales_return_register_mop r JOIN salesmgmt.sales_return_register h ON h.business_id = r.business_id AND h.id = r.sales_return_register_id
+            WHERE r.business_id = $1 AND r.cashier_shift_id = $2 AND h.status = 'posted' GROUP BY 1) x
+          GROUP BY 1`,
+      ),
+      q<Row>(
+        `SELECT b.taxable - r.taxable AS taxable, b.cgst - r.cgst AS cgst, b.sgst - r.sgst AS sgst, b.igst - r.igst AS igst, b.cess - r.cess AS cess
+           FROM (SELECT COALESCE(sum(taxable_amount), 0) AS taxable, COALESCE(sum(cgst_amount), 0) AS cgst, COALESCE(sum(sgst_amount), 0) AS sgst,
+                        COALESCE(sum(igst_amount), 0) AS igst, COALESCE(sum(cess_amount), 0) AS cess
+                   FROM salesmgmt.sales_register WHERE business_id = $1 AND cashier_shift_id = $2 AND status = 'posted') b,
+                (SELECT COALESCE(sum(taxable_amount), 0) AS taxable, COALESCE(sum(cgst_amount), 0) AS cgst, COALESCE(sum(sgst_amount), 0) AS sgst,
+                        COALESCE(sum(igst_amount), 0) AS igst, COALESCE(sum(cess_amount), 0) AS cess
+                   FROM salesmgmt.sales_return_register WHERE business_id = $1 AND cashier_shift_id = $2 AND status = 'posted') r`,
+      ),
+      q<{ closed_by_name: string | null }>(
+        `SELECT (SELECT trim(n.first_name || ' ' || coalesce(n.last_name, '')) FROM (
+                   SELECT first_name, last_name FROM mastercreations.owner_master WHERE id = s.closed_by
+                   UNION ALL
+                   SELECT first_name, last_name FROM mastercreations.employee_master WHERE business_id = s.business_id AND id = s.closed_by) n LIMIT 1) AS closed_by_name
+           FROM salesmgmt.cashier_shift s WHERE s.business_id = $1 AND s.id = $2`,
+      ),
+    ]);
     const [[sales], [returns], taxByRate, tenders, [seller]] = await Promise.all([
       q<Row>(
         `SELECT count(*) FILTER (WHERE status = 'posted')::int AS bills_count, count(*) FILTER (WHERE status = 'cancelled')::int AS voids_count,
@@ -188,8 +311,124 @@ export class DayEndClosingService {
       ),
     ]);
 
+    const closed = closing.shift.status === 'closed';
+    const txnsOf = new Map(txnRows.map((t) => [t.mode_of_payment_id, t.txns]));
+    const cashTender = tenders.find((t) => t.mop_type === 'cash');
+    const float = D(closing.drawer.opening_float);
+    // Cash in Drawer (Net of Float): what the till took in cash vs what was counted, both less the opening float.
+    const cashExpected = D(closing.drawer.expected_cash).minus(float);
+    const cashDeclared = closing.drawer.counted_cash === null ? null : D(closing.drawer.counted_cash).minus(float);
+    const recon: Row[] = [
+      {
+        key: 'cash',
+        label: 'Cash in Drawer (Net of Float)',
+        mode_of_payment_id: cashTender?.mode_of_payment_id ?? null,
+        mop_type: 'cash',
+        txns: cashTender ? (txnsOf.get(cashTender.mode_of_payment_id) ?? 0) : 0,
+        expected_amount: money(cashExpected),
+        declared_amount: cashDeclared === null ? null : money(cashDeclared),
+        difference_amount: cashDeclared === null ? null : money(cashDeclared.minus(cashExpected)),
+      },
+      ...closing.non_cash.map((t) => ({
+        key: t.mode_of_payment_id,
+        label: t.mop_name,
+        mode_of_payment_id: t.mode_of_payment_id,
+        mop_type: t.mop_type,
+        txns: txnsOf.get(t.mode_of_payment_id) ?? 0,
+        expected_amount: t.expected_amount,
+        declared_amount: t.declared_amount,
+        difference_amount: t.difference_amount ?? (t.declared_amount === null ? null : money(D(t.declared_amount).minus(t.expected_amount))),
+      })),
+      // Khata / customer credit: no money to count; the system figure is the declaration.
+      {
+        key: 'khata',
+        label: 'Khata / Customer Credit',
+        mode_of_payment_id: null,
+        mop_type: 'credit',
+        system_only: true,
+        txns: closing.khata_credit.bills,
+        expected_amount: closing.khata_credit.amount,
+        declared_amount: closing.khata_credit.amount,
+        difference_amount: '0.00',
+      },
+    ]
+      // Payment modes the till never used and nobody declared are left out.
+      .filter((r) => r.key === 'cash' || r.key === 'khata' || (r.txns as number) > 0 || !D(r.expected_amount as string).isZero() || r.declared_amount !== null)
+      .map((r) => {
+        const status = tenderStatus(r.difference_amount as string | null);
+
+        return { ...r, status, status_label: STATUS_LABEL[status] };
+      });
+    const sumOf = (k: string) => recon.reduce((acc, r) => acc.plus((r[k] as string | null) ?? 0), D(0));
+    const allDeclared = recon.every((r) => r.declared_amount !== null);
+    const expectedNet = sumOf('expected_amount');
+    const declaredNet = allDeclared ? sumOf('declared_amount') : null;
+    const difference = declaredNet === null ? null : declaredNet.minus(expectedNet);
+    const cashDiff = D((recon[0].difference_amount as string | null) ?? 0);
+    const netSales = D(sales.gross_sales as string).minus(returns.returns_total as string);
+
     return {
       report_type: closing.shift.status === 'closed' ? 'Z' : 'X',
+      /** Tiles: NET DAY SALES · TOTAL EXPECTED TENDERS (incl. opening float) · TOTAL DECLARED / COUNTED · NET TENDER DIFFERENCE. */
+      kpis: {
+        net_day_sales: money(netSales),
+        invoices_count: sales.bills_count,
+        returns_count: returns.returns_count,
+        returns_total: money(returns.returns_total as string),
+        opening_float: money(float),
+        total_expected_tenders: money(expectedNet.plus(float)),
+        total_expected_net_of_float: money(expectedNet),
+        total_declared: declaredNet === null ? null : money(declaredNet.plus(float)),
+        net_difference: difference === null ? null : money(difference),
+        difference_status: tenderStatus(difference === null ? null : money(difference)),
+        /** "Shortage in Cash Drawer" / "Excess in Cash Drawer" when the cash line is off, else by the overall difference. */
+        difference_label:
+          difference === null ? 'Not yet counted'
+          : !cashDiff.isZero() ? (cashDiff.isNegative() ? 'Shortage in Cash Drawer' : 'Excess in Cash Drawer')
+          : difference.isZero() ? 'All tenders matched'
+          : difference.isNegative() ? 'Shortage in tenders' : 'Excess in tenders',
+        verified_by: closed ? (closing.shift.cashier.name ?? closer?.closed_by_name ?? null) : null,
+      },
+      /** Tender-Wise Difference & Reconciliation (cash net of float; Khata at its system figure). */
+      tender_reconciliation: {
+        rows: recon,
+        totals: {
+          txns: recon.reduce((acc, r) => acc + (r.txns as number), 0),
+          expected_amount: money(expectedNet),
+          declared_amount: declaredNet === null ? null : money(declaredNet),
+          difference_amount: difference === null ? null : money(difference),
+        },
+      },
+      /** GST & Tax Summary (Day): net of returns of the shift. */
+      gst_summary: {
+        taxable_amount: money(gst.taxable as string),
+        cgst_amount: money(gst.cgst as string),
+        sgst_amount: money(gst.sgst as string),
+        cgst_sgst_amount: money(D(gst.cgst as string).plus(gst.sgst as string)),
+        igst_amount: money(gst.igst as string),
+        cess_amount: money(gst.cess as string),
+        total_tax: money(D(gst.cgst as string).plus(gst.sgst as string).plus(gst.igst as string).plus(gst.cess as string)),
+      },
+      /** Shift & Audit Notes. */
+      audit: {
+        closed_at: closing.shift.closed_at ?? null,
+        closed_by_name: closer?.closed_by_name ?? null,
+        cash_variance: closed ? money(cashDiff) : null,
+        cash_variance_status: closed ? tenderStatus(money(cashDiff)) : null,
+        /** No GL vouchers in the system yet: the variance is recorded on the shift, not posted to a Short / Excess ledger. */
+        variance_posting: closed && !cashDiff.isZero() ? { posted: false, reason: 'GL_NOT_AVAILABLE', ledger: null } : null,
+        next_day_opening_float: closing.handover.retained_float,
+        safe_drop_amount: closing.handover.safe_drop_amount,
+        closing_notes: closing.handover.closing_notes,
+        day_status: closing.day.status,
+        note: closed
+          ? [
+              `Closed${closing.shift.closed_at ? ` at ${new Date(closing.shift.closed_at as string).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' })}` : ''}${closer?.closed_by_name ? ` by ${closer.closed_by_name}` : ''}.`,
+              cashDiff.isZero() ? 'Cash matched.' : `${money(cashDiff.abs())} cash ${cashDiff.isNegative() ? 'shortage' : 'excess'} recorded on the shift.`,
+              closing.handover.retained_float ? `Next day opening float: ${closing.handover.retained_float}.` : null,
+            ].filter(Boolean).join(' ')
+          : null,
+      },
       preview: closing.shift.status !== 'closed',
       z_number: closing.shift.cashier_shift_code,
       seller,

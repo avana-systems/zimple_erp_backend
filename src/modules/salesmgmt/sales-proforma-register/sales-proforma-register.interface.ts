@@ -16,6 +16,8 @@ export interface ISalesProformaRegister {
   price_includes_tax: boolean;
   sales_agent_master_id: string | null;
   valid_until: string | null;
+  /** "Advance 50%": share of the total asked as advance; null = the full total. */
+  advance_request_pct: string | null;
   bill_total: string;
   discount_total: string;
   taxable_amount: string;

@@ -1,19 +1,22 @@
-import { BadRequestException, ConflictException, Injectable, StreamableFile } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, ServiceUnavailableException, StreamableFile } from '@nestjs/common';
 import { QueryTypes, Transaction } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { peekDocNo, salesDocYear } from '../../../common/utils/doc-number.util';
 import { assertDocumentStatus, DocumentStatus, todayIst } from '../../../common/utils/document-status.util';
 import { D, Decimal, money, qty } from '../../../common/utils/money.util';
+import { toE164 } from '../../../common/utils/phone.util';
 import { SqlWhere, sqlPage } from '../../../common/utils/sql-page.util';
+import { CustomerNotificationService } from '../../customermgmt/customer-notification/customer-notification.service';
 import { PostingContextService } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
 import { addDays, csvFile, pctChange, previousPeriod } from '../../../common/utils/register.util';
 import { AdvanceHolder, AdvanceInput, SalesAdvanceService } from '../sales-document/sales-advance.service';
 import { SalesContextService, SalesSettingRow } from '../sales-document/sales-context.service';
 import { SalesDocumentInput, SalesDocumentService, taxSummary } from '../sales-document/sales-document.service';
+import { SalesOrderRegisterService } from '../sales-order-register/sales-order-register.service';
 import { PosService } from '../sales-register/pos.service';
-import { ProformaContextQueryDto, ProformaRegisterFilterDto, ProformaRegisterQueryDto } from './sales-proforma-register.dto';
+import { ImportableOrdersQueryDto, ProformaContextQueryDto, ProformaRegisterFilterDto, ProformaRegisterQueryDto, SendSalesProformaWhatsAppDto } from './sales-proforma-register.dto';
 
 type Row = Record<string, unknown>;
 
@@ -21,6 +24,12 @@ type Row = Record<string, unknown>;
 export const PROFORMA_DUE_DAYS = 7;
 const EXPORT_LIMIT = 10_000;
 const PRINT_LIMIT = 2_000;
+
+const inr = (v: unknown) => `₹${new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(v))}`;
+
+/** "Advance 50%": the advance asked on a total (the full total when no % is set), 2 dp. */
+export const requestedAdvance = (total: string | number, pct: string | null | undefined) =>
+  money(pct ? D(total).times(pct).div(100) : D(total));
 
 const LIFECYCLE_LABEL: Record<string, string> = {
   draft: 'Draft',
@@ -51,6 +60,8 @@ export class SalesProformaRegisterService extends SalesDocumentService {
     sequelize: Sequelize,
     private readonly advances: SalesAdvanceService,
     private readonly pos: PosService,
+    private readonly orders: SalesOrderRegisterService,
+    private readonly customerNotifications: CustomerNotificationService,
   ) {
     super(sales, context, posting, sequelize);
   }
@@ -59,6 +70,9 @@ export class SalesProformaRegisterService extends SalesDocumentService {
 
   /** DUE DATE defaults to the proforma date + PROFORMA_DUE_DAYS and may not be before it. */
   protected override applyDefaults(dto: SalesDocumentInput & Row, _settings: SalesSettingRow, date: string): void {
+    if (dto.advance_request_pct !== undefined && dto.advance_request_pct !== null && D(dto.advance_request_pct as string).lte(0)) {
+      throw new BadRequestException({ message: 'Advance % must be above 0 (omit it to ask for the full amount)', details: { code: 'INVALID_ADVANCE_PCT', field: 'advance_request_pct' } });
+    }
     if (!dto.valid_until) dto.valid_until = addDays(date, PROFORMA_DUE_DAYS);
     if ((dto.valid_until as string) < date) {
       throw new BadRequestException({ message: 'Due date cannot be before the proforma date', details: { code: 'INVALID_DATE', field: 'valid_until' } });
@@ -100,6 +114,154 @@ export class SalesProformaRegisterService extends SalesDocumentService {
       round_off_to: settings.round_off_to,
       header: await this.pos.screenHeader(auth, location, date),
     };
+  }
+
+  /** "Proforma Summary" plus the advance asked ("Advance 50%" of the total). */
+  override async preview(auth: BusinessAuthUser, input: SalesDocumentInput) {
+    const out = await super.preview(auth, input);
+    const total = out.totals.total_amount ?? '0';
+    const pct = ((out as Row).advance_request_pct as string | null) ?? null;
+
+    return { ...out, advance_request: { pct, amount: requestedAdvance(total, pct), balance_on_delivery: money(D(total).minus(requestedAdvance(total, pct))) } };
+  }
+
+  // ---------------------------------------------------------------- linked SO ("LINKED SO REF")
+
+  /** Sales orders a proforma can be raised from: posted, not yet converted or invoiced; newest first. */
+  importableOrders(businessId: string, q: ImportableOrdersQueryDto) {
+    return this.sequelize.query<Row>(
+      `SELECT h.id, h.order_num, h.order_date, h.expected_delivery_date, h.customer_po_ref, h.customer_master_id, h.customer_name, h.customer_gstin,
+              h.location_master_id, h.total_amount,
+              (SELECT count(*)::int FROM salesmgmt.sales_order_register_details d WHERE d.business_id = h.business_id AND d.sales_order_register_id = h.id) AS item_count,
+              COALESCE((SELECT sum(a.amount - a.refunded_amount) FROM salesmgmt.sales_order_advance a
+                         WHERE a.business_id = h.business_id AND a.sales_order_register_id = h.id AND a.status <> 'cancelled'), 0)::numeric(18, 2) AS advance_paid
+         FROM salesmgmt.sales_order_register h
+        WHERE h.business_id = $1 AND h.status = 'posted' AND h.converted_doc_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM salesmgmt.sales_register b WHERE b.business_id = h.business_id AND b.source_doc_type = 'sales_order' AND b.source_doc_id = h.id AND b.status <> 'cancelled')
+          AND ($2::uuid IS NULL OR h.customer_master_id = $2) AND ($3::uuid IS NULL OR h.location_master_id = $3)
+          AND ($4::text IS NULL OR h.order_num ILIKE $4 OR h.customer_name ILIKE $4 OR h.customer_po_ref ILIKE $4 OR h.customer_gstin ILIKE $4)
+        ORDER BY h.order_date DESC, h.sales_order_register_code DESC LIMIT 50`,
+      { bind: [businessId, q.customer_master_id ?? null, q.location_master_id ?? null, q.search ? `%${q.search.trim()}%` : null], type: QueryTypes.SELECT },
+    );
+  }
+
+  /**
+   * New PI from a sales order: a draft proforma with the order's customer, lines and prices, linked to it (advances are
+   * then shared with the order). Due date and advance % get their defaults; edit with PUT and post as usual.
+   */
+  async createFromOrder(auth: BusinessAuthUser, orderId: string, advanceRequestPct?: string) {
+    const { converted_doc_id: id } = await this.orders.convert(auth, orderId, 'sales_proforma');
+    const [h] = await this.sequelize.query<{ proforma_date: string }>('SELECT proforma_date FROM salesmgmt.sales_proforma_register WHERE business_id = $1 AND id = $2', {
+      bind: [auth.businessId, id],
+      type: QueryTypes.SELECT,
+    });
+
+    if (advanceRequestPct !== undefined && D(advanceRequestPct).lte(0)) {
+      throw new BadRequestException({ message: 'Advance % must be above 0', details: { code: 'INVALID_ADVANCE_PCT', field: 'advance_request_pct' } });
+    }
+
+    await this.sequelize.query(
+      `UPDATE salesmgmt.sales_proforma_register SET valid_until = COALESCE(valid_until, $3::date), advance_request_pct = COALESCE($4::numeric, advance_request_pct), updated_at = now()
+        WHERE business_id = $1 AND id = $2`,
+      { bind: [auth.businessId, id, addDays(h.proforma_date, PROFORMA_DUE_DAYS), advanceRequestPct ?? null] },
+    );
+
+    return this.getDetail(auth.businessId, id);
+  }
+
+  // ---------------------------------------------------------------- Save & Send PI
+
+  /**
+   * "Save & Send PI": posted proforma summary to the customer on WhatsApp (their WhatsApp number, then phone, or `to`)
+   * with the advance asked, due date, bank details and the UPI pay link for the advance; logged in the customer message log.
+   */
+  async sendWhatsApp(auth: BusinessAuthUser, id: string, dto: SendSalesProformaWhatsAppDto) {
+    const pi = (await this.getDetail(auth.businessId, id)) as Row & { lines: Row[]; advance_request: Row };
+
+    assertDocumentStatus(pi as unknown as { status: string }, [DocumentStatus.Posted], 'send');
+    if (!pi.customer_master_id) {
+      throw new BadRequestException({ message: 'Pick a customer to send the proforma to', details: { code: 'CUSTOMER_REQUIRED', field: 'customer_master_id' } });
+    }
+
+    const [contact] = await this.sequelize.query<{ customer_phone: string | null; customer_whatsapp: string | null }>(
+      'SELECT customer_phone, customer_whatsapp FROM customermgmt.customer_master WHERE business_id = $1 AND id = $2',
+      { bind: [auth.businessId, pi.customer_master_id], type: QueryTypes.SELECT },
+    );
+    const own = contact?.customer_whatsapp ?? (contact?.customer_phone ? toE164(contact.customer_phone) : null);
+    const to = dto.to ? toE164(dto.to) : own;
+
+    if (!to) {
+      throw new BadRequestException({
+        message: dto.to ? 'Invalid WhatsApp number' : 'The customer has no WhatsApp number',
+        details: { code: dto.to ? 'PHONE_INVALID' : 'WHATSAPP_MISSING', field: 'to' },
+      });
+    }
+
+    const payment = await this.paymentDetails(auth.businessId, pi.advance_request.outstanding as string, pi.proforma_num as string);
+    const [{ business_name }] = await this.sequelize.query<{ business_name: string }>('SELECT business_name FROM mastercreations.business_master WHERE id = $1', {
+      bind: [auth.businessId],
+      type: QueryTypes.SELECT,
+    });
+    const shown = pi.lines.slice(0, 20).map((l) => `${l.line_no}. ${l.item_name} x ${D(l.item_qty as string).toString()} ${l.item_unit_name ?? ''} @ ${inr(l.item_sale_rate)} = ${inr(l.item_row_total)}`);
+    const gst = D(pi.cgst_amount as string).plus(pi.sgst_amount as string).plus(pi.igst_amount as string).plus(pi.cess_amount as string);
+    const ask = pi.advance_request;
+    const text = [
+      `${business_name}: Proforma Invoice ${pi.proforma_num}`,
+      `Dear ${pi.customer_name}, please find our proforma invoice${pi.linked_order_num ? ` against order ${pi.linked_order_num}` : ''}.`,
+      `Date: ${pi.proforma_date}${pi.due_date ? ` | Due: ${pi.due_date}` : ''}`,
+      '',
+      ...shown,
+      ...(pi.lines.length > shown.length ? [`... and ${pi.lines.length - shown.length} more items`] : []),
+      '',
+      `Taxable value: ${inr(pi.taxable_amount)}`,
+      `GST: ${inr(gst)}`,
+      ...(D(pi.other_charges as string).gt(0) ? [`Freight & packing: ${inr(pi.other_charges)}`] : []),
+      `Proforma total: ${inr(pi.total_amount)}`,
+      `Advance${ask.pct ? ` (${D(ask.pct as string).toString()}%)` : ''} payable: ${inr(ask.amount)}${D(ask.received as string).gt(0) ? ` | received: ${inr(ask.received)} | due now: ${inr(ask.outstanding)}` : ''}`,
+      ...(payment.bank ? ['', `Bank: ${payment.bank.bank_name ?? ''} | A/c ${payment.bank.account_no} | IFSC ${payment.bank.ifsc ?? '-'} | ${payment.bank.account_name ?? business_name}`] : []),
+      ...(payment.upi?.upi_uri ? [`UPI: ${payment.upi.vpa}`] : []),
+      '',
+      'This is a proforma invoice, not a tax invoice.',
+    ].join('\n');
+    const outcome = await this.customerNotifications.send({
+      businessId: auth.businessId,
+      customerId: pi.customer_master_id as string,
+      type: 'proforma',
+      periodKey: `manual:${id}:${new Date().toISOString()}`,
+      to,
+      text,
+      template: { key: 'proforma', params: [String(pi.customer_name), business_name, String(pi.proforma_num), inr(pi.total_amount), inr(ask.outstanding), String(pi.due_date ?? '-')] },
+      actorId: auth.actorId,
+    });
+
+    if (outcome.status === 'failed') {
+      throw new ServiceUnavailableException({ message: 'WhatsApp message could not be sent; try again', details: { code: 'NOTIFICATION_FAILED' } });
+    }
+
+    return { sales_proforma_register_id: id, proforma_num: pi.proforma_num, sent_to: to, ...outcome };
+  }
+
+  /**
+   * "Bank Details & UPI QR printed on Proforma PDF": the bank account (bank-type payment mode with an account number)
+   * and UPI ID chosen for documents (mop_print_on_documents, else the first with details), and a upi://pay link for
+   * `amount` (the QR). Either part is null when not set up.
+   */
+  async paymentDetails(businessId: string, amount: string, note?: string) {
+    const [bank] = await this.sequelize.query<Row>(
+      `SELECT id AS mode_of_payment_id, mop_name, mop_bank_name AS bank_name, mop_bank_account_name AS account_name, mop_bank_account_no AS account_no,
+              mop_bank_ifsc AS ifsc, mop_bank_branch AS branch
+         FROM accounts.mode_of_payment WHERE business_id = $1 AND is_active AND mop_type = 'bank' AND mop_bank_account_no IS NOT NULL
+        ORDER BY mop_print_on_documents DESC, mop_code LIMIT 1`,
+      { bind: [businessId], type: QueryTypes.SELECT },
+    );
+    const [upiMode] = await this.sequelize.query<{ id: string }>(
+      `SELECT id FROM accounts.mode_of_payment WHERE business_id = $1 AND is_active AND mop_type = 'upi' AND mop_upi_vpa IS NOT NULL
+        ORDER BY mop_print_on_documents DESC, mop_code LIMIT 1`,
+      { bind: [businessId], type: QueryTypes.SELECT },
+    );
+    const upi = upiMode && D(amount).gt(0) ? await this.pos.upiQr(businessId, { mode_of_payment_id: upiMode.id, amount: money(amount), note: note?.slice(0, 35) }) : null;
+
+    return { bank: (bank as { account_no: string; bank_name: string | null; ifsc: string | null; account_name: string | null } & Row) ?? null, upi };
   }
 
   // ---------------------------------------------------------------- register screen
@@ -198,14 +360,34 @@ export class SalesProformaRegisterService extends SalesDocumentService {
       /** held_by: 'order' = shared with the linked sales order; 'proforma' = this proforma's own. */
       advance: { held_by: holder.orderId ? 'order' : 'proforma', ...advances, receipts: advances.advances, advances: undefined },
       balance_after_advance: money(Decimal.max(total.minus(advances.balance), 0)),
+      /** "Advance 50%": asked, received (paid less refunds) and still to collect. */
+      advance_request: {
+        pct: detail.advance_request_pct ?? null,
+        amount: requestedAdvance(total.toString(), detail.advance_request_pct as string | null),
+        received: money(advances.paid),
+        outstanding: money(Decimal.max(D(requestedAdvance(total.toString(), detail.advance_request_pct as string | null)).minus(advances.paid), 0)),
+        met: D(advances.paid).gte(requestedAdvance(total.toString(), detail.advance_request_pct as string | null)),
+      },
     };
   }
 
   /** Print / PDF payload: seller, proforma with lines, GST by rate, advances. */
   async print(businessId: string, id: string) {
     const proforma = await this.getDetail(businessId, id);
+    const ask = proforma.advance_request;
+    // QR for what is still to collect: the advance outstanding, else the balance after advances.
+    const due = D(ask.outstanding).gt(0) ? ask.outstanding : proforma.balance_after_advance;
 
-    return { seller: await this.seller(businessId, (proforma as Row).location_master_id as string), proforma, tax_summary: proforma.tax_summary, advance: proforma.advance };
+    return {
+      seller: await this.seller(businessId, (proforma as Row).location_master_id as string),
+      proforma,
+      tax_summary: proforma.tax_summary,
+      advance: proforma.advance,
+      advance_request: ask,
+      payment: { ...(await this.paymentDetails(businessId, due, (proforma as Row).proforma_num as string)), amount_due: due },
+      /** "No Stock / Ledger Impact". */
+      notice: 'This is a proforma invoice and not a tax invoice. No stock or ledger effect.',
+    };
   }
 
   /**
@@ -354,16 +536,17 @@ export class SalesProformaRegisterService extends SalesDocumentService {
                WHEN x.status = 'cancelled' THEN 'cancelled'
                WHEN x.invoice_id IS NOT NULL THEN 'converted_to_invoice'
                WHEN x.converted_doc_type = 'sales_delivery_challan' THEN 'converted_to_challan'
-               WHEN x.advance_paid >= x.total_amount THEN 'advance_paid'
+               WHEN x.advance_paid >= x.advance_requested THEN 'advance_paid'
                WHEN x.advance_paid > 0 THEN 'partially_paid'
                ELSE 'awaiting_advance'
              END AS lifecycle_status,
-             (x.status = 'posted' AND x.invoice_id IS NULL AND x.due_date < $2::date AND x.advance_paid < x.total_amount) AS overdue,
+             (x.status = 'posted' AND x.invoice_id IS NULL AND x.due_date < $2::date AND x.advance_paid < x.advance_requested) AS overdue,
              (x.due_date - $2::date) AS days_to_due
         FROM (
           SELECT h.id, h.sales_proforma_register_code, h.proforma_num, h.proforma_date, h.valid_until AS due_date, h.location_master_id, lm.location_name,
                  h.customer_master_id, h.customer_name, h.customer_gstin, cm.customer_phone, h.sales_agent_master_id, sa.sales_agent_name,
                  li.item_count, li.total_qty, h.taxable_amount, h.total_amount, h.status,
+                 h.advance_request_pct, round(h.total_amount * COALESCE(h.advance_request_pct, 100) / 100, 2) AS advance_requested,
                  h.source_doc_type, h.source_doc_id, so.id AS linked_order_id, so.order_num AS linked_order_num, sq.quotation_num AS linked_quotation_num,
                  h.converted_doc_type, h.converted_doc_id, COALESCE(sr.bill_num, dc.challan_num) AS converted_doc_num,
                  COALESCE(sr.id, sr2.id) AS invoice_id, COALESCE(sr.bill_num, sr2.bill_num) AS invoice_num,

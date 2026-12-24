@@ -1,9 +1,9 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, StreamableFile } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { CurrentUser, RequirePermission } from '../../../common/auth/decorators';
 import { SubmitShiftCloseDto } from '../cashier-shift/cashier-shift.dto';
-import { CloseDayDto, DayEndQueryDto, DayEndReportQueryDto, ReopenDayDto } from './day-end-closing.dto';
+import { CloseDayDto, DayEndQueryDto, DayEndReportQueryDto, ReopenDayDto, ZReportQueryDto } from './day-end-closing.dto';
 import { DayEndClosingService } from './day-end-closing.service';
 
 @ApiTags('Sales · Day end')
@@ -55,9 +55,16 @@ export class ShiftDayEndController {
 
   @Get(':id/z-report')
   @RequirePermission('salesmgmt.shift.manage')
-  @ApiOperation({ summary: 'Preview Z-Report: X-report while the shift is open, Z-report once closed (bills, voids, returns, GST by rate, tenders, Khata, drawer, denominations)' })
-  zReport(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
-    return this.days.zReport(user.businessId, id);
+  @ApiOperation({ summary: 'Day End Report: X-report while open; archived Z-report once closed (KPI tiles, tender reconciliation net of float, GST summary, audit notes, bills, voids, returns, GST by rate, tenders, Khata, drawer, denominations)' })
+  zReport(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Query() query: ZReportQueryDto) {
+    return this.days.zReport(user.businessId, id, { live: query.live });
+  }
+
+  @Get(':id/z-report/export')
+  @RequirePermission('salesmgmt.shift.manage')
+  @ApiOperation({ summary: 'Export Z-Report (CSV): summary tiles, tender-wise reconciliation, GST by rate, audit notes' })
+  zReportExport(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Query() query: ZReportQueryDto): Promise<StreamableFile> {
+    return this.days.zReportCsv(user.businessId, id, { live: query.live });
   }
 
   @Post(':id/submit')

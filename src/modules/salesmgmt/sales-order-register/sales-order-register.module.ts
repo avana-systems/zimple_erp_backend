@@ -11,5 +11,6 @@ import { SalesOrderRegisterService } from './sales-order-register.service';
   imports: [SequelizeModule.forFeature([SalesOrderRegisterModel, SalesOrderRegisterDetailsModel]), StockRegisterModule, SalesDocumentModule, SalesRegisterModule],
   controllers: [SalesOrderRegisterController],
   providers: [SalesOrderRegisterService],
+  exports: [SalesOrderRegisterService],
 })
 export class SalesOrderRegisterModule {}

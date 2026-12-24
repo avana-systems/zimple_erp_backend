@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsDateString, IsIn, IsInt, IsNumberString, IsOptional, IsString, IsUUID, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsDateString, IsIn, IsInt, IsNumberString, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { SalesLineDto } from '../sales-document/sales-document.dto';
 
 /** Create or replace a proforma invoice (SRD 3.11-3.12); saved as draft unless post: true. */
@@ -29,6 +29,11 @@ export class SaveSalesProformaRegisterDto {
   @IsOptional()
   @IsDateString({ strict: true })
   valid_until?: string;
+
+  @ApiPropertyOptional({ example: '50', description: '"Advance 50%": share of the PI total asked as advance (0 < pct ≤ 100); omit for the full total' })
+  @IsOptional()
+  @Matches(/^(100(\.0{1,2})?|\d{1,2}(\.\d{1,2})?)$/, { message: 'advance_request_pct must be from 0.01 to 100' })
+  advance_request_pct?: string;
 
   @ApiPropertyOptional({ format: 'uuid' })
   @IsOptional()
@@ -146,4 +151,40 @@ export class ProformaContextQueryDto {
   @IsOptional()
   @IsDateString({ strict: true })
   proforma_date?: string;
+}
+
+/** "LINKED SO REF" picker: sales orders a proforma can be raised from. */
+export class ImportableOrdersQueryDto {
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  location_master_id?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  customer_master_id?: string;
+
+  @ApiPropertyOptional({ description: 'SO no, customer name, customer PO ref or GSTIN' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  search?: string;
+}
+
+/** New PI from a sales order. */
+export class CreateProformaFromOrderDto {
+  @ApiPropertyOptional({ example: '50', description: '"Advance 50%": share of the total asked as advance; omit for the full total' })
+  @IsOptional()
+  @Matches(/^(100(\.0{1,2})?|\d{1,2}(\.\d{1,2})?)$/, { message: 'advance_request_pct must be from 0.01 to 100' })
+  advance_request_pct?: string;
+}
+
+/** "Save & Send PI" on WhatsApp. */
+export class SendSalesProformaWhatsAppDto {
+  @ApiPropertyOptional({ example: '+91 98201 55410', description: "Defaults to the customer's WhatsApp number, then phone" })
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  to?: string;
 }

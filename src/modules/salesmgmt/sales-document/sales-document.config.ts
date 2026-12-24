@@ -57,6 +57,6 @@ export const SALES_DOC_CONFIG: Record<SalesDocType, SalesDocConfig> = {
 export const SALES_DOC_EXTRA_COLUMNS: Record<SalesDocType, string[]> = {
   sales_quotation: ['valid_until', 'reference_no'],
   sales_order: ['expected_delivery_date', 'customer_po_ref', 'customer_po_date'],
-  sales_proforma: ['valid_until'],
+  sales_proforma: ['valid_until', 'advance_request_pct'],
   sales_delivery_challan: ['vehicle_no', 'transporter'],
 };

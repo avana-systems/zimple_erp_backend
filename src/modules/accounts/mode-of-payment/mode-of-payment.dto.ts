@@ -41,6 +41,43 @@ export class CreateModeOfPaymentDto {
   @IsString()
   @MaxLength(100)
   mop_upi_payee_name?: string;
+
+  @ApiPropertyOptional({ example: 'HDFC Bank', description: 'Bank type: printed on proformas ("Bank Details & UPI QR")' })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(100)
+  mop_bank_name?: string;
+
+  @ApiPropertyOptional({ example: 'LoKa Mart Pvt Ltd' })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(120)
+  mop_bank_account_name?: string;
+
+  @ApiPropertyOptional({ example: '50200012345678' })
+  @IsOptional()
+  @Matches(/^[0-9A-Za-z]{6,34}$/, { message: 'mop_bank_account_no must be 6-34 letters / digits' })
+  mop_bank_account_no?: string;
+
+  @ApiPropertyOptional({ example: 'HDFC0001234' })
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+  @Matches(/^[A-Z]{4}0[A-Z0-9]{6}$/, { message: 'mop_bank_ifsc must be a valid IFSC (e.g. HDFC0001234)' })
+  mop_bank_ifsc?: string;
+
+  @ApiPropertyOptional({ example: 'Connaught Place, New Delhi' })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(100)
+  mop_bank_branch?: string;
+
+  @ApiPropertyOptional({ default: false, description: 'Print these bank / UPI details on proformas' })
+  @IsOptional()
+  @IsBoolean()
+  mop_print_on_documents?: boolean;
 }
 
 export class UpdateModeOfPaymentDto extends PartialType(CreateModeOfPaymentDto) {

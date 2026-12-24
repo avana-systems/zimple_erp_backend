@@ -4,7 +4,7 @@ import { registerAs } from '@nestjs/config';
 export const GUPSHUP_DUMMY_API_KEY = 'dummy-gupshup-api-key';
 
 /** Logical message templates the app sends outside the 24-hour customer-service window. */
-export const WHATSAPP_TEMPLATE_KEYS = ['otp', 'birthday_greeting', 'anniversary_greeting', 'customer_statement', 'quotation'] as const;
+export const WHATSAPP_TEMPLATE_KEYS = ['otp', 'birthday_greeting', 'anniversary_greeting', 'customer_statement', 'quotation', 'proforma'] as const;
 export type WhatsAppTemplateKey = (typeof WHATSAPP_TEMPLATE_KEYS)[number];
 
 export interface GupshupConfig {
@@ -46,6 +46,7 @@ export default registerAs('whatsapp', (): WhatsAppConfig => {
         anniversary_greeting: process.env.GUPSHUP_TEMPLATE_ANNIVERSARY || undefined,
         customer_statement: process.env.GUPSHUP_TEMPLATE_STATEMENT || undefined,
         quotation: process.env.GUPSHUP_TEMPLATE_QUOTATION || undefined,
+        proforma: process.env.GUPSHUP_TEMPLATE_PROFORMA || undefined,
       },
     },
   };

@@ -48,6 +48,9 @@ export class SalesProformaRegisterModel extends BusinessBaseModel<ISalesProforma
   @Column({ type: DataType.DATEONLY, allowNull: true })
   declare valid_until: string | null;
 
+  @Column(DataType.DECIMAL(5, 2))
+  declare advance_request_pct: string | null;
+
   @Column({ type: DataType.DECIMAL(18, 2), allowNull: true })
   declare bill_total: string;
 
