@@ -35,6 +35,12 @@ export class SalesSettingModel extends BusinessBaseModel<ISalesSetting, ISalesSe
   @Column({ type: DataType.INTEGER, allowNull: true })
   declare credit_note_validity_days: number;
 
+  @Column({ type: DataType.INTEGER, allowNull: false, defaultValue: 14 })
+  declare quotation_validity_days: number;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare quotation_terms: string | null;
+
   @Column({ type: DataType.BOOLEAN, allowNull: true })
   declare allow_sale_above_mrp: boolean;
 

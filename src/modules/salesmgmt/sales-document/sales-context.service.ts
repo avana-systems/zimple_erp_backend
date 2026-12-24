@@ -4,6 +4,7 @@ import { Sequelize } from 'sequelize-typescript';
 import { ActorPermissionService } from '../../../common/auth/actor-permission.service';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { D, money, qty, rate4 } from '../../../common/utils/money.util';
+import { loadTiers, pickTier, PriceTierRow, tierRate } from '../../inventorymgmt/item-price-tier/item-price-tier.util';
 import { PostingLocation } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
 import { parseScaleLabel } from './sales-pricing.util';
@@ -21,6 +22,9 @@ export interface SalesSettingRow {
   return_number_prefix: string;
   credit_note_prefix: string;
   credit_note_validity_days: number;
+  /** Absent until migration 20261224000100 has run. */
+  quotation_validity_days?: number;
+  quotation_terms?: string | null;
   allow_sale_above_mrp: boolean;
   scale_barcode_enabled: boolean;
   scale_barcode_prefixes: string;
@@ -70,7 +74,25 @@ export interface BuildLinesOptions {
   inclusive: boolean;
   /** Split each line over stock lots (FEFO) when no lot is named — bills and delivery challans. */
   allocateLots: boolean;
+  /** Price lines without a rate from the item's quantity tiers (inventorymgmt.item_price_tier) — sales documents. */
+  tierPricing?: boolean;
 }
+
+/** Stock a location can still promise per item: on hand less active reservations (optionally not counting one document's). */
+export interface ItemAvailability {
+  item_master_id: string;
+  on_hand: string;
+  reserved: string;
+  available: string;
+}
+
+/** Sales documents linked by source_doc_type / source_doc_id (quotation → order → proforma → challan). */
+const SOURCE_TABLES: Record<string, string> = {
+  sales_quotation: 'sales_quotation_register',
+  sales_order: 'sales_order_register',
+  sales_proforma: 'sales_proforma_register',
+  sales_delivery_challan: 'sales_delivery_challan_register',
+};
 
 export interface BuiltLine {
   row: Record<string, unknown>;
@@ -90,6 +112,13 @@ export class SalesContextService {
     private readonly posting: StockPostingService,
     private readonly permissions: ActorPermissionService,
   ) {}
+
+  /** A bill / document discount above max_bill_discount_pct of the line total needs salesmgmt.discount.override. */
+  async assertBillDiscount(auth: BusinessAuthUser, discount: string, lineTotal: string, settings: SalesSettingRow, transaction?: Transaction) {
+    if (D(lineTotal).lte(0) || D(discount).div(lineTotal).times(100).lte(settings.max_bill_discount_pct)) return;
+
+    await this.permissions.assert(auth, 'salesmgmt.discount.override', `Discount is above the ${D(settings.max_bill_discount_pct).toFixed(2)}% limit`, transaction);
+  }
 
   async settings(businessId: string, transaction?: Transaction): Promise<SalesSettingRow> {
     await this.sequelize.query('INSERT INTO salesmgmt.sales_setting (business_id) VALUES ($1) ON CONFLICT (business_id) DO NOTHING', {
@@ -182,6 +211,13 @@ export class SalesContextService {
   async buildLines(requests: SalesLineRequest[], o: BuildLinesOptions): Promise<BuiltLine[]> {
     const out: BuiltLine[] = [];
     const { auth, transaction } = o;
+    let tiersOf = new Map<string, PriceTierRow[]>();
+
+    if (o.tierPricing) {
+      const ids = requests.filter((r) => !r.item_sale_rate && r.item_master_id).map((r) => r.item_master_id!);
+
+      tiersOf = await this.tiersFor(auth.businessId, ids, transaction);
+    }
 
     for (const [index, req] of requests.entries()) {
       const n = index + 1;
@@ -305,9 +341,15 @@ export class SalesContextService {
           ? D(req.discount_amount).div(D(lineQty).times(req.item_sale_rate ?? slices[0].lot?.item_child_sales_rate ?? item.item_default_sales_rate ?? 1)).times(100).toFixed(4)
           : undefined;
 
+      // Quantity tiers ("Tier Pricing") price the whole line on its total quantity when no rate was sent.
+      if (o.tierPricing && !req.item_sale_rate && !tiersOf.has(itemId)) tiersOf = new Map([...tiersOf, ...(await this.tiersFor(auth.businessId, [itemId], transaction))]);
+
+      const tier = o.tierPricing && !req.item_sale_rate ? pickTier(tiersOf.get(itemId) ?? [], lineQty) : null;
+
       for (const slice of slices) {
-        const rate = req.item_sale_rate ?? slice.lot?.item_child_sales_rate ?? item.item_default_sales_rate ?? fallbackRate;
         const mrp = slice.lot?.item_child_mrp ?? item.item_default_mrp ?? fallbackMrp;
+        const tiered = tier ? tierRate(tier, mrp) : null;
+        const rate = req.item_sale_rate ?? tiered ?? slice.lot?.item_child_sales_rate ?? item.item_default_sales_rate ?? fallbackRate;
 
         if (rate === null || rate === undefined) fail(`no sale rate for ${item.item_name}; send item_sale_rate`, 'RATE_REQUIRED');
         if (mrp && D(rate).gt(mrp) && !o.settings.allow_sale_above_mrp) fail(`rate ${money(rate)} is above MRP ${money(mrp)}`, 'ABOVE_MRP');
@@ -366,6 +408,7 @@ export class SalesContextService {
             item_row_total: amounts.item_row_total,
             discount_override_by: overrideBy,
             source_line_id: req.source_line_id ?? null,
+            ...(o.tierPricing ? { price_tier_no: tiered ? tier!.tier_no : null } : {}),
           },
           tax: amounts,
           serial_numbers: take,
@@ -376,6 +419,89 @@ export class SalesContextService {
     }
 
     return out.map((l, i) => ({ ...l, row: { ...l.row, line_no: i + 1 } }));
+  }
+
+  private tiersFor(businessId: string, itemIds: string[], transaction?: Transaction) {
+    return loadTiers(this.sequelize, businessId, itemIds, transaction);
+  }
+
+  /**
+   * On hand, reserved and available (on hand − active reservations) per item at a location; lapsed reservations
+   * expire first. excludeDocId leaves one document's own reservations out (an order re-checking itself).
+   */
+  async availability(businessId: string, locationId: string, itemIds: string[], excludeDocId?: string | null, transaction?: Transaction): Promise<Map<string, ItemAvailability>> {
+    const ids = [...new Set(itemIds)];
+    const out = new Map<string, ItemAvailability>();
+
+    if (!ids.length) return out;
+
+    await this.sequelize.query(
+      `UPDATE inventorymgmt.stock_reservation SET status = 'expired', updated_at = now()
+        WHERE business_id = $1 AND location_master_id = $2 AND status = 'active' AND expires_at IS NOT NULL AND expires_at < now()`,
+      { bind: [businessId, locationId], transaction },
+    );
+
+    const rows = await this.sequelize.query<ItemAvailability>(
+      `SELECT i.id AS item_master_id,
+              round(COALESCE(s.on_hand, 0), 3)::text AS on_hand,
+              round(COALESCE(r.reserved, 0), 3)::text AS reserved,
+              round(COALESCE(s.on_hand, 0) - COALESCE(r.reserved, 0), 3)::text AS available
+         FROM unnest($3::uuid[]) AS i(id)
+         LEFT JOIN (SELECT item_master_id, sum(item_qty) AS on_hand FROM inventorymgmt.stock_register
+                     WHERE business_id = $1 AND location_master_id = $2 AND item_master_id = ANY($3::uuid[]) GROUP BY 1) s ON s.item_master_id = i.id
+         LEFT JOIN (SELECT item_master_id, sum(reserved_qty - fulfilled_qty) AS reserved FROM inventorymgmt.stock_reservation
+                     WHERE business_id = $1 AND location_master_id = $2 AND status = 'active' AND item_master_id = ANY($3::uuid[])
+                       AND ($4::uuid IS NULL OR source_doc_id <> $4) GROUP BY 1) r ON r.item_master_id = i.id`,
+      { bind: [businessId, locationId, ids, excludeDocId ?? null], type: QueryTypes.SELECT, transaction },
+    );
+
+    for (const r of rows) out.set(r.item_master_id, r);
+
+    return out;
+  }
+
+  /** The sales order a document descends from (itself when it is one), following source links up to the quotation. */
+  async rootOrderId(businessId: string, docType: string | null | undefined, docId: string | null | undefined, transaction?: Transaction): Promise<string | null> {
+    let type = docType ?? null;
+    let id = docId ?? null;
+
+    for (let hops = 0; type && id && hops < 4; hops++) {
+      if (type === 'sales_order') return id;
+
+      const table = SOURCE_TABLES[type];
+
+      if (!table) return null;
+
+      const [row] = await this.sequelize.query<{ source_doc_type: string | null; source_doc_id: string | null }>(
+        `SELECT source_doc_type, source_doc_id FROM salesmgmt.${table} WHERE business_id = $1 AND id = $2`,
+        { bind: [businessId, id], type: QueryTypes.SELECT, transaction },
+      );
+
+      type = row?.source_doc_type ?? null;
+      id = row?.source_doc_id ?? null;
+    }
+
+    return null;
+  }
+
+  /** Goods of the order have left (billed or delivered): its active reservations are fulfilled. */
+  async fulfilOrderReservations(businessId: string, orderId: string, transaction: Transaction) {
+    await this.sequelize.query(
+      `UPDATE inventorymgmt.stock_reservation SET status = 'fulfilled', fulfilled_qty = reserved_qty, updated_at = now()
+        WHERE business_id = $1 AND source_doc_type = 'sales_order' AND source_doc_id = $2 AND status = 'active'`,
+      { bind: [businessId, orderId], transaction },
+    );
+  }
+
+  /** The bill / challan that took the goods out was cancelled: the order holds its stock again (unless the order was cancelled). */
+  async reopenOrderReservations(businessId: string, orderId: string, transaction: Transaction) {
+    await this.sequelize.query(
+      `UPDATE inventorymgmt.stock_reservation r SET status = 'active', fulfilled_qty = 0, updated_at = now()
+         FROM salesmgmt.sales_order_register o
+        WHERE r.business_id = $1 AND r.source_doc_type = 'sales_order' AND r.source_doc_id = $2 AND r.status = 'fulfilled'
+          AND o.business_id = r.business_id AND o.id = r.source_doc_id AND o.status = 'posted'`,
+      { bind: [businessId, orderId], transaction },
+    );
   }
 
   async resolveCode(businessId: string, code: string, transaction?: Transaction) {

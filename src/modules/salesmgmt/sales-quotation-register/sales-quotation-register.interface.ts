@@ -16,6 +16,7 @@ export interface ISalesQuotationRegister {
   price_includes_tax: boolean;
   sales_agent_master_id: string | null;
   valid_until: string | null;
+  reference_no: string | null;
   bill_total: string;
   discount_total: string;
   taxable_amount: string;

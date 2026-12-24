@@ -29,6 +29,13 @@ export interface ISalesReturnRegister {
   mop_acc_id: string | null;
   refunded_amount: string;
   credit_note_id: string | null;
+  einvoice_status: string;
+  irn: string | null;
+  irn_ack_no: string | null;
+  irn_ack_date: Date | null;
+  signed_qr_code: string | null;
+  irn_cancelled_at: Date | null;
+  irn_cancel_reason: string | null;
   comments: string | null;
   status: string;
   cancelled_at: Date | null;

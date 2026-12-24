@@ -16,6 +16,8 @@ export interface ISalesOrderRegister {
   price_includes_tax: boolean;
   sales_agent_master_id: string | null;
   expected_delivery_date: string | null;
+  customer_po_ref: string | null;
+  customer_po_date: string | null;
   bill_total: string;
   discount_total: string;
   taxable_amount: string;

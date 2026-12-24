@@ -59,6 +59,8 @@ export interface ISalesRegister {
   signed_qr_code: string | null;
   eway_bill_no: string | null;
   eway_bill_date: Date | null;
+  irn_cancelled_at: Date | null;
+  irn_cancel_reason: string | null;
   status: string;
   cancelled_at: Date | null;
   cancelled_by: string | null;

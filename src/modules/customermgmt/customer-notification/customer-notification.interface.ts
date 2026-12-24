@@ -1,6 +1,6 @@
 import { WhatsAppTemplateKey } from '../../../config/whatsapp.config';
 
-export const CUSTOMER_NOTIFICATION_TYPES = ['birthday_greeting', 'anniversary_greeting', 'monthly_statement', 'statement'] as const;
+export const CUSTOMER_NOTIFICATION_TYPES = ['birthday_greeting', 'anniversary_greeting', 'monthly_statement', 'statement', 'quotation'] as const;
 export type CustomerNotificationType = (typeof CUSTOMER_NOTIFICATION_TYPES)[number];
 
 export const CUSTOMER_NOTIFICATION_STATUSES = ['pending', 'sent', 'dry_run', 'failed'] as const;

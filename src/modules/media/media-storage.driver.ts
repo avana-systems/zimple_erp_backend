@@ -3,7 +3,8 @@ import { Readable } from 'stream';
 /** Where uploaded files physically live. Keys are validated by MediaStorageService before they reach a driver. */
 export interface MediaStorageDriver {
   readonly name: string;
-  save(key: string, data: Buffer, contentType: string): Promise<void>;
+  /** private: never cached by browsers / CDNs and encrypted at rest (KYC documents). */
+  save(key: string, data: Buffer, contentType: string, options?: { private?: boolean }): Promise<void>;
   /** Null when the file does not exist. */
   read(key: string): Promise<Buffer | null>;
   /** Null when the file does not exist. */

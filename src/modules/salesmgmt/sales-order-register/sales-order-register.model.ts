@@ -48,6 +48,12 @@ export class SalesOrderRegisterModel extends BusinessBaseModel<ISalesOrderRegist
   @Column({ type: DataType.DATEONLY, allowNull: true })
   declare expected_delivery_date: string | null;
 
+  @Column({ type: DataType.STRING(50), allowNull: true })
+  declare customer_po_ref: string | null;
+
+  @Column({ type: DataType.DATEONLY, allowNull: true })
+  declare customer_po_date: string | null;
+
   @Column({ type: DataType.DECIMAL(18, 2), allowNull: true })
   declare bill_total: string;
 

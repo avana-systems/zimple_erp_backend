@@ -1,8 +1,8 @@
-import { Controller, Get, Header, Param, StreamableFile } from '@nestjs/common';
+import { Controller, Get, Header, NotFoundException, Param, StreamableFile } from '@nestjs/common';
 import { ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import { Public } from '../../common/auth/decorators';
-import { MediaStorageService } from './media-storage.service';
+import { MediaStorageService, isPrivateMediaKey } from './media-storage.service';
 
 const MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' };
 
@@ -26,6 +26,10 @@ export class MediaController {
   @ApiParam({ name: 'file', example: '3f0c9a8e-5b8f-4a43-9a51-7f2d0e7c1a10.webp' })
   async file(@Param('folder') folder: string, @Param('file') file: string): Promise<StreamableFile> {
     const key = `${folder}/${file}`;
+
+    // Personal documents (KYC) are only served through their own permission-checked endpoints.
+    if (isPrivateMediaKey(key)) throw new NotFoundException({ message: 'File not found', details: { code: 'MEDIA_NOT_FOUND' } });
+
     const { stream, size } = await this.storage.stream(key);
 
     return new StreamableFile(stream, { type: MIME[file.split('.').pop() ?? ''] ?? 'application/octet-stream', ...(size !== null && { length: size }) });

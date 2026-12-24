@@ -87,6 +87,28 @@ export class SalesReturnRegisterModel extends BusinessBaseModel<ISalesReturnRegi
   @Column({ type: DataType.UUID, allowNull: true })
   declare credit_note_id: string | null;
 
+  /** GST credit note e-invoice (CRN): not_applicable | pending | generated | failed | cancelled. */
+  @Column({ type: DataType.STRING(20), allowNull: false, defaultValue: 'not_applicable' })
+  declare einvoice_status: string;
+
+  @Column({ type: DataType.STRING(64), allowNull: true })
+  declare irn: string | null;
+
+  @Column({ type: DataType.STRING(20), allowNull: true })
+  declare irn_ack_no: string | null;
+
+  @Column({ type: DataType.DATE, allowNull: true })
+  declare irn_ack_date: Date | null;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare signed_qr_code: string | null;
+
+  @Column({ type: DataType.DATE, allowNull: true })
+  declare irn_cancelled_at: Date | null;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare irn_cancel_reason: string | null;
+
   @Column({ type: DataType.TEXT, allowNull: true })
   declare comments: string | null;
 

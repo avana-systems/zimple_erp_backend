@@ -7,8 +7,21 @@ import { LocalStorageDriver } from './local-storage.driver';
 import { MediaStorageDriver } from './media-storage.driver';
 import { S3StorageDriver } from './s3-storage.driver';
 
-/** Storage keys look like "item-images/<uuid>.<ext>": a folder and a random file name, nothing a client chose. */
-export const MEDIA_KEY_PATTERN = /^[a-z-]+\/[0-9a-f-]{36}\.(png|jpg|webp)$/;
+/**
+ * Storage keys are a top folder, optional sub-folders and a random file name, nothing a client chose:
+ * "item-images/<uuid>.webp", "employee-documents/<business>/<employee>/id-proof/<uuid>.pdf".
+ * Segments are lowercase letters, digits and dashes only (no dots, so no path traversal).
+ */
+export const MEDIA_KEY_PATTERN = /^[a-z-]+(\/[0-9a-z-]{1,64}){0,4}\/[0-9a-f-]{36}\.(png|jpg|webp|pdf)$/;
+
+/**
+ * Folders holding personal documents: never served by the public /media route, never given a URL, saved with
+ * no-store caching and server-side encryption. Their keys stay on the server; files go out only through an
+ * authenticated, permission-checked endpoint.
+ */
+export const PRIVATE_MEDIA_FOLDERS = ['employee-documents'] as const;
+
+export const isPrivateMediaKey = (key: string): boolean => PRIVATE_MEDIA_FOLDERS.some((folder) => key.startsWith(`${folder}/`));
 
 const notFound = () => new NotFoundException({ message: 'File not found', details: { code: 'MEDIA_NOT_FOUND' } });
 
@@ -49,7 +62,7 @@ export class MediaStorageService implements OnModuleInit {
   }
 
   save(key: string, data: Buffer, contentType: string): Promise<void> {
-    return this.driver.save(this.check(key), data, contentType);
+    return this.driver.save(this.check(key), data, contentType, { private: isPrivateMediaKey(key) });
   }
 
   async read(key: string): Promise<Buffer> {
@@ -83,6 +96,8 @@ export class MediaStorageService implements OnModuleInit {
 
   /** Where clients load the file from. */
   url(key: string): string {
+    if (isPrivateMediaKey(key)) throw new Error(`No public URL for private media ${key}`);
+
     return this.config.publicBaseUrl ? `${this.config.publicBaseUrl}/${this.prefixed(key)}` : this.driver.defaultUrl(key);
   }
 

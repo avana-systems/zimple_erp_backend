@@ -55,8 +55,8 @@ export const SALES_DOC_CONFIG: Record<SalesDocType, SalesDocConfig> = {
 
 /** Header columns specific to one document type (copied on conversion when the target has them). */
 export const SALES_DOC_EXTRA_COLUMNS: Record<SalesDocType, string[]> = {
-  sales_quotation: ['valid_until'],
-  sales_order: ['expected_delivery_date'],
+  sales_quotation: ['valid_until', 'reference_no'],
+  sales_order: ['expected_delivery_date', 'customer_po_ref', 'customer_po_date'],
   sales_proforma: ['valid_until'],
   sales_delivery_challan: ['vehicle_no', 'transporter'],
 };

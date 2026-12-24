@@ -223,12 +223,12 @@ export class ItemMasterService {
         }
 
         await this.validate(auth.businessId, null, fields, transaction);
-        fields.item_master_product_code =
-          fields.item_master_product_code ?? (await this.generateSku(auth.businessId, fields.item_name, fields.item_category_id ?? null, transaction));
-        await this.assertSkuFree(auth.businessId, fields.item_master_product_code, null, transaction);
+        // Local, not written back to fields: a retried transaction generates the SKU afresh.
+        const sku = fields.item_master_product_code ?? (await this.generateSku(auth.businessId, fields.item_name, fields.item_category_id ?? null, transaction));
+        await this.assertSkuFree(auth.businessId, sku, null, transaction);
 
         const item = await this.itemModel.create(
-          { ...fields, business_id: auth.businessId, item_master_code: code, item_structure: item_tracking_type === 'hybrid' ? 'bundle' : 'simple', created_by: auth.actorId },
+          { ...fields, item_master_product_code: sku, business_id: auth.businessId, item_master_code: code, item_structure: item_tracking_type === 'hybrid' ? 'bundle' : 'simple', created_by: auth.actorId },
           { transaction },
         );
 
@@ -324,6 +324,9 @@ export class ItemMasterService {
 
     try {
       const newId = await this.sequelize.transaction(async (transaction) => {
+        // A retried transaction (connection lost) starts over: drop the image copies the rolled-back attempt made.
+        if (copied.length) await Promise.all(copied.splice(0).map((key) => this.storage.remove(key)));
+
         const source = await this.get(auth.businessId, id, transaction, true);
         let parentId: string | null = null;
 

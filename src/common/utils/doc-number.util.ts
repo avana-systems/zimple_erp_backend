@@ -101,3 +101,13 @@ export async function peekSeriesNo(sequelize: Sequelize, target: SeriesTarget): 
 
   return formatSeries(target, next);
 }
+
+/**
+ * Financial year as printed in sales document numbers: "2026-27" → "26-27". Keeps INV/26-27/00001 within the
+ * 16 characters the GST e-invoice portal (IRP) accepts as a document number (with a prefix of up to 4 characters).
+ */
+export function salesDocYear(fyLabel: string): string {
+  const m = /^(?:\d{2})?(\d{2})-(\d{2})$/.exec(fyLabel.trim());
+
+  return m ? `${m[1]}-${m[2]}` : fyLabel;
+}

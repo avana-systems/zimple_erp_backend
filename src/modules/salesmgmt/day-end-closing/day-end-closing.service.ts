@@ -131,9 +131,15 @@ export class DayEndClosingService {
     const tenders = await many<{ mode_of_payment_id: string; mop_name: string; mop_type: string; received: string; refunded: string; net: string }>(
       `SELECT p.id AS mode_of_payment_id, p.mop_name, p.mop_type,
               COALESCE((SELECT sum(m.mop_id_amount) FROM salesmgmt.sales_register_mop m JOIN salesmgmt.sales_register s ON s.business_id = m.business_id AND s.id = m.sales_register_id
-                         WHERE m.business_id = p.business_id AND m.mode_of_payment_id = p.id AND ${billWhere} AND s.status = 'posted'), 0) AS received,
+                         WHERE m.business_id = p.business_id AND m.mode_of_payment_id = p.id AND ${billWhere} AND s.status = 'posted' AND m.sales_order_advance_id IS NULL), 0)
+              -- order advances: counted the day they were taken, not again when a bill adjusts them
+              + COALESCE((SELECT sum(a.amount) FROM salesmgmt.sales_order_advance a
+                           WHERE a.business_id = p.business_id AND a.mode_of_payment_id = p.id AND a.location_master_id = $2 AND a.receipt_date = $3::date), 0) AS received,
               COALESCE((SELECT sum(x.mop_id_amount) FROM salesmgmt.sales_return_register_mop x JOIN salesmgmt.sales_return_register r ON r.business_id = x.business_id AND r.id = x.sales_return_register_id
-                         WHERE x.business_id = p.business_id AND x.mode_of_payment_id = p.id AND ${retWhere} AND r.status = 'posted'), 0) AS refunded,
+                         WHERE x.business_id = p.business_id AND x.mode_of_payment_id = p.id AND ${retWhere} AND r.status = 'posted'), 0)
+              + COALESCE((SELECT sum(a.refunded_amount) FROM salesmgmt.sales_order_advance a
+                           WHERE a.business_id = p.business_id AND a.mode_of_payment_id = p.id AND a.location_master_id = $2
+                             AND a.refunded_at IS NOT NULL AND (a.refunded_at AT TIME ZONE 'Asia/Kolkata')::date = $3::date), 0) AS refunded,
               0 AS net
          FROM accounts.mode_of_payment p WHERE p.business_id = $1 ORDER BY p.mop_code`,
     );

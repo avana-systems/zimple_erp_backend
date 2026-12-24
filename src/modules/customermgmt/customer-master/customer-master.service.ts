@@ -13,6 +13,7 @@ import { CUSTOMER_GROUP_KEY } from '../../accounts/accounts-master/accounts-mast
 import { AccountsMasterService } from '../../accounts/accounts-master/accounts-master.service';
 import { ExternalLookupService } from '../../external-lookup/external-lookup.service';
 import { CentralDataStateService } from '../../main/central-data-state/central-data-state.service';
+import { CustomerLoyaltyService } from '../customer-loyalty/customer-loyalty.service';
 import { CustomerNotificationService } from '../customer-notification/customer-notification.service';
 import { LookupResult, TaxpayerDetails } from '../../external-lookup/external-lookup.interface';
 import { CustomerMasterAuditModel } from './customer-master-audit.model';
@@ -71,6 +72,7 @@ export class CustomerMasterService {
     private readonly states: CentralDataStateService,
     private readonly externalLookups: ExternalLookupService,
     private readonly customerNotifications: CustomerNotificationService,
+    private readonly loyalty: CustomerLoyaltyService,
     private readonly sequelize: Sequelize,
   ) {}
 
@@ -353,7 +355,7 @@ export class CustomerMasterService {
     const bind = [businessId, id];
     const select = <T extends object>(sql: string, b: unknown[] = bind) => this.sequelize.query<T>(sql, { bind: b, type: QueryTypes.SELECT });
 
-    const [outstanding, creditNotes, recent, [origin], [lastActivity], actors, [ledger], [overdue]] = await Promise.all([
+    const [outstanding, creditNotes, recent, [origin], [lastActivity], actors, [ledger], [overdue], loyalty] = await Promise.all([
       select(
         `SELECT id, bill_num, business_date, total_amount, paid_amount, balance_due FROM salesmgmt.sales_register
           WHERE business_id = $1 AND customer_master_id = $2 AND status = 'posted' AND balance_due > 0 ORDER BY business_date`,
@@ -382,12 +384,18 @@ export class CustomerMasterService {
         `SELECT id, accounts_master_code, acc_name FROM accounts.accounts_master WHERE business_id = $1 AND id = $2`,
         [businessId, customer.customer_account_id],
       ),
+      // Overdue = past bill date + credit days, against today in the business's time zone (the DB clock is UTC,
+      // so current_date would be a day behind IST until 05:30). Bills carry no due date, so the customer's
+      // current credit period applies to old bills too.
       select<{ count: number; amount: string }>(
-        `SELECT count(*)::int AS count, COALESCE(sum(balance_due), 0) AS amount FROM salesmgmt.sales_register
-          WHERE business_id = $1 AND customer_master_id = $2 AND status = 'posted' AND balance_due > 0
-            AND business_date + $3::int < current_date`,
+        `SELECT count(*)::int AS count, COALESCE(sum(s.balance_due), 0) AS amount
+           FROM salesmgmt.sales_register s
+           JOIN mastercreations.business_master b ON b.id = s.business_id
+          WHERE s.business_id = $1 AND s.customer_master_id = $2 AND s.status = 'posted' AND s.balance_due > 0
+            AND s.business_date + $3::int < (now() AT TIME ZONE b.time_zone)::date`,
         [...bind, customer.customer_credit_days ?? 0],
       ),
+      this.loyalty.summary(businessId, id),
     ]);
 
     const outstandingTotal = (outstanding as { balance_due: string }[]).reduce((sum, b) => sum.plus(b.balance_due), new Decimal(0));
@@ -397,7 +405,20 @@ export class CustomerMasterService {
       origin_location: origin ?? null,
       created_by_name: actors.get(customer.created_by ?? '') ?? null,
       updated_by_name: actors.get(customer.updated_by ?? '') ?? null,
+      // Footer "Audit Log: Last updated … by …": a customer never edited shows its creation.
+      last_updated_at: customer.updated_at,
+      last_updated_by_name: actors.get(customer.updated_by ?? customer.created_by ?? '') ?? null,
       last_activity: lastActivity ?? null,
+      // Section 05 "Loyalty Tier & Rewards": tier badge, points and their rupee value at the billing counter.
+      loyalty: {
+        tier: customer.customer_tier,
+        tier_label: CUSTOMER_TIERS.find((t) => t.value === customer.customer_tier)?.label ?? customer.customer_tier,
+        points: loyalty.points,
+        redeemable_value: loyalty.value,
+        can_redeem: loyalty.can_redeem,
+        program_enabled: loyalty.settings.is_enabled,
+        birthday_multiplier: loyalty.settings.birthday_multiplier,
+      },
       credit_account: ledger ?? null,
       credit_health: this.creditHealth(customer, outstandingTotal, overdue),
       supply_type: !origin || !customer.customer_state_code ? null : origin.state_code === customer.customer_state_code ? 'intra_state' : 'inter_state',

@@ -12,6 +12,7 @@ import { ItemGroupModule } from './item-group/item-group.module';
 import { ItemHsnModule } from './item-hsn/item-hsn.module';
 import { ItemIngredientsMasterModule } from './item-ingredients-master/item-ingredients-master.module';
 import { ItemMasterModule } from './item-master/item-master.module';
+import { ItemPriceTierModule } from './item-price-tier/item-price-tier.module';
 import { ItemReorderLevelModule } from './item-reorder-level/item-reorder-level.module';
 import { ItemSerialModule } from './item-serial/item-serial.module';
 import { ItemSubGroupModule } from './item-sub-group/item-sub-group.module';
@@ -52,6 +53,7 @@ import { InventoryDefaultsSeeder } from './inventory-defaults.seeder';
     ItemHsnModule,
     ItemIngredientsMasterModule,
     ItemMasterModule,
+    ItemPriceTierModule,
     ItemReorderLevelModule,
     ItemSerialModule,
     ItemSubGroupModule,

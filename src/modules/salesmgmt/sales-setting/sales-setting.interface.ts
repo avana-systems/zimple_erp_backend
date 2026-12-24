@@ -12,6 +12,8 @@ export interface ISalesSetting {
   return_number_prefix: string;
   credit_note_prefix: string;
   credit_note_validity_days: number;
+  quotation_validity_days: number;
+  quotation_terms: string | null;
   allow_sale_above_mrp: boolean;
   scale_barcode_enabled: boolean;
   scale_barcode_prefixes: string;

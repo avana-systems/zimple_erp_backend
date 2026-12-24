@@ -4,19 +4,62 @@ import { Sequelize } from 'sequelize-typescript';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { CancelDocumentDto } from '../../../common/dto/cancel-document.dto';
 import { nextBusinessCode } from '../../../common/utils/business-code.util';
-import { nextDocNo } from '../../../common/utils/doc-number.util';
+import { nextDocNo, salesDocYear } from '../../../common/utils/doc-number.util';
 import { assertDocumentStatus, DocumentStatus, todayIst } from '../../../common/utils/document-status.util';
-import { D } from '../../../common/utils/money.util';
+import { D, Decimal, money } from '../../../common/utils/money.util';
 import { SqlWhere, sqlPage } from '../../../common/utils/sql-page.util';
-import { PostingContextService } from '../../inventorymgmt/stock-register/posting-context.service';
+import { PostingContextService, PostingLocation } from '../../inventorymgmt/stock-register/posting-context.service';
 import { StockPostingService } from '../../inventorymgmt/stock-register/stock-posting.service';
 import { StockMovementInput, StockWarning } from '../../inventorymgmt/stock-register/stock-register.interface';
-import { CustomerRow, SalesContextService, SalesLineRequest } from './sales-context.service';
+import { allocate } from '../sales-scheme/sales-scheme.engine';
+import { BuiltLine, CustomerRow, SalesContextService, SalesLineRequest, SalesSettingRow } from './sales-context.service';
 import { SALES_DOC_CONFIG, SALES_DOC_EXTRA_COLUMNS, SalesDocConfig, SalesDocType } from './sales-document.config';
 import { SalesLineDto, SalesRegisterQueryDto } from './sales-document.dto';
-import { computeSalesTotals } from './sales-tax.util';
+import { addLineDiscount, lineNet, PricedRow } from './sales-pricing.util';
+import { computeSalesTotals, SalesTotals } from './sales-tax.util';
+import { inRolledBackTransaction } from '../../../common/utils/transaction.util';
 
 type Row = Record<string, unknown>;
+
+/** Something the user should know after a save / post that did not stop it (negative stock, short reservation, credit). */
+export type SalesDocWarning = StockWarning | { code: string; message: string; [key: string]: unknown };
+
+/** A document priced in memory (preview) or about to be saved. */
+export interface PricedDocument {
+  dto: SalesDocumentInput & Row;
+  settings: SalesSettingRow;
+  location: PostingLocation;
+  date: string;
+  year: { id: string; fy_label: string };
+  customer: CustomerRow | null;
+  interState: boolean;
+  built: BuiltLine[];
+  /** Each line's share of the additional discount (other_discounts). */
+  shares: Decimal[];
+  totals: SalesTotals;
+}
+
+/** GST by rate ("CGST (9%)"), from priced or saved lines. */
+export function taxSummary(lines: Row[]) {
+  const byRate = new Map<string, Record<string, Decimal>>();
+
+  for (const l of lines) {
+    const rate = D(l.item_gst_rate as string).toFixed(2);
+    const acc = byRate.get(rate) ?? { taxable_value: D(0), cgst_amount: D(0), sgst_amount: D(0), igst_amount: D(0), cess_amount: D(0) };
+
+    for (const k of Object.keys(acc)) acc[k] = acc[k].plus(l[k] as string);
+    byRate.set(rate, acc);
+  }
+
+  return [...byRate.entries()]
+    .sort(([a], [b]) => D(a).cmp(b))
+    .map(([rate, acc]) => ({
+      gst_rate: rate,
+      cgst_rate: D(rate).div(2).toFixed(2),
+      sgst_rate: D(rate).div(2).toFixed(2),
+      ...Object.fromEntries(Object.entries(acc).map(([k, v]) => [k, money(v)])),
+    }));
+}
 
 /** Body of create / replace for any of the four documents (each module's DTO adds its date / extra fields). */
 export interface SalesDocumentInput {
@@ -82,8 +125,10 @@ export abstract class SalesDocumentService {
   async getDetail(businessId: string, id: string) {
     const header = await this.header(businessId, id);
     const lines = await this.sequelize.query(
-      `SELECT d.*, im.item_name FROM ${this.table}_details d
+      `SELECT d.*, im.item_name, im.item_print_name, im.item_master_product_code, h.item_hsn, u.item_unit_name FROM ${this.table}_details d
          JOIN inventorymgmt.item_master im ON im.business_id = d.business_id AND im.id = d.item_master_id
+         LEFT JOIN inventorymgmt.item_hsn h ON h.business_id = im.business_id AND h.id = im.item_hsn_id
+         LEFT JOIN inventorymgmt.item_unit u ON u.business_id = im.business_id AND u.id = im.item_unit_id
         WHERE d.business_id = $1 AND d.${this.cfg.table}_id = $2 ORDER BY d.line_no`,
       { bind: [businessId, id], type: QueryTypes.SELECT },
     );
@@ -129,6 +174,8 @@ export abstract class SalesDocumentService {
       assertDocumentStatus(h as { status: string }, [DocumentStatus.Draft, DocumentStatus.Posted], 'cancel');
       await this.assertNotConverted(auth.businessId, h, t);
 
+      await this.beforeCancel(auth, h, t);
+
       let result: StockWarning[] = [];
 
       if (h.status === 'posted') {
@@ -144,6 +191,12 @@ export abstract class SalesDocumentService {
             { businessId: auth.businessId, actorId: auth.actorId, movementDate: todayIst(), sourceDocType: 'sales_delivery_challan', sourceDocId: id },
             t,
           ));
+        }
+        // A cancelled delivery challan gives the goods back to the order it delivered.
+        if (this.type === 'sales_delivery_challan') {
+          const orderId = await this.sales.rootOrderId(auth.businessId, h.source_doc_type as string | null, h.source_doc_id as string | null, t);
+
+          if (orderId) await this.sales.reopenOrderReservations(auth.businessId, orderId, t);
         }
       }
 
@@ -188,7 +241,7 @@ export abstract class SalesDocumentService {
       const date = todayIst();
       const year = await this.context.yearFor(auth.businessId, location.legal_entity_master_id, date, t);
       const code = await nextBusinessCode(this.sequelize, t, `salesmgmt.${target.table}`, `${target.table}_code`, auth.businessId);
-      const num = await nextDocNo(this.sequelize, t, `salesmgmt.${target.table}`, auth.businessId, year.id, target.prefix, year.fy_label);
+      const num = await nextDocNo(this.sequelize, t, `salesmgmt.${target.table}`, auth.businessId, year.id, target.prefix, salesDocYear(year.fy_label));
       const common = [
         'location_master_id', 'customer_master_id', 'customer_name', 'customer_gstin', 'place_of_supply', 'is_inter_state', 'price_includes_tax', 'sales_agent_master_id',
         'bill_total', 'discount_total', 'taxable_amount', 'cgst_amount', 'sgst_amount', 'igst_amount', 'cess_amount', 'other_charges', 'other_discounts', 'round_off',
@@ -253,36 +306,126 @@ export abstract class SalesDocumentService {
     }
   }
 
-  private async save(auth: BusinessAuthUser, existing: Row | null, input: SalesDocumentInput, t: Transaction): Promise<string> {
+  /** Hook for document-specific defaults (e.g. a quotation's valid_until) before pricing; `dto` may be changed in place. */
+  protected applyDefaults(_dto: SalesDocumentInput & Row, _settings: SalesSettingRow, _date: string): void {}
+
+  /** Hook after a create / replace has written the header and lines (same transaction); `existing` is null on create. */
+  protected async afterSave(_auth: BusinessAuthUser, _id: string, _existing: Row | null, _dto: SalesDocumentInput & Row, _t: Transaction): Promise<void> {}
+
+  /** Hook before a cancel (header locked, status checked); throw to refuse. */
+  protected async beforeCancel(_auth: BusinessAuthUser, _header: Row, _t: Transaction): Promise<void> {}
+
+  /** Hook after a post (same transaction): extra warnings to report. */
+  protected async afterPost(_auth: BusinessAuthUser, _header: Row, _t: Transaction): Promise<SalesDocWarning[]> {
+    return [];
+  }
+
+  /**
+   * Prices a document without saving: lines (rates, line discounts, GST), then the additional discount (other_discounts)
+   * spread over the lines in proportion to their value before GST — as the POS bill does, so a converted bill shows the
+   * same taxable value and total. A line keeps its own discount_pct / discount_amount (the item discount); its taxable
+   * value, GST and row total include its share of the additional discount (additional_discount_share).
+   */
+  protected async price(auth: BusinessAuthUser, input: SalesDocumentInput, t: Transaction): Promise<PricedDocument> {
     const dto = input as SalesDocumentInput & Row;
-    const { stem, table } = this.cfg;
     const settings = await this.sales.settings(auth.businessId, t);
     const location = await this.context.location(auth.businessId, dto.location_master_id, t);
-    const date = (dto[`${stem}_date`] as string | undefined) ?? todayIst();
+    const date = (dto[`${this.cfg.stem}_date`] as string | undefined) ?? todayIst();
+
+    this.applyDefaults(dto, settings, date);
+
     const year = await this.context.yearFor(auth.businessId, location.legal_entity_master_id, date, t);
     const customer: CustomerRow | null = dto.customer_master_id ? await this.sales.customer(auth.businessId, dto.customer_master_id, t) : null;
 
     if (this.cfg.requireCustomer && !customer) throw new BadRequestException({ message: `${this.cfg.label} needs a customer`, details: { code: 'CUSTOMER_REQUIRED' } });
 
     const interState = this.sales.interState(location, customer);
-    const built = await this.sales.buildLines(dto.lines as SalesLineRequest[], {
-      auth,
-      transaction: t,
-      location,
-      settings,
-      interState,
-      inclusive: settings.price_includes_tax,
-      allocateLots: false,
-    });
+    const inclusive = settings.price_includes_tax;
+    const built = await this.sales.buildLines(dto.lines as SalesLineRequest[], { auth, transaction: t, location, settings, interState, inclusive, allocateLots: false, tierPricing: true });
+    const extra = D(dto.other_discounts);
 
-    let totals;
+    if (extra.isNegative()) throw new BadRequestException({ message: 'other_discounts cannot be negative', details: { code: 'INVALID_AMOUNT' } });
+
+    const lineTotal = built.reduce((acc, b) => acc.plus(b.tax.item_row_total), D(0));
+    const shares = built.map(() => D(0));
+
+    if (extra.gt(0)) {
+      await this.sales.assertBillDiscount(auth, extra.toString(), lineTotal.toString(), settings, t);
+
+      const nets = built.map((b) => lineNet(b.row as PricedRow));
+      const left = nets.reduce((acc, n) => acc.plus(n), D(0));
+
+      if (extra.gt(left)) throw new BadRequestException({ message: `Discounts (${money(extra)}) exceed the document value (${money(left)})`, details: { code: 'INVALID_AMOUNT' } });
+
+      allocate(extra, nets).forEach((share, i) => {
+        if (share.lte(0)) return;
+
+        const row = built[i].row;
+        const item = { discount_pct: row.discount_pct, discount_amount: row.discount_amount };
+
+        built[i].tax = addLineDiscount(row as PricedRow, share, inclusive, interState);
+        Object.assign(row, item);
+        shares[i] = share;
+      });
+    }
+
+    let totals: SalesTotals;
 
     try {
-      totals = computeSalesTotals(built.map((b) => b.tax), dto, settings.round_off_to);
+      totals = computeSalesTotals(built.map((b) => b.tax), { other_charges: dto.other_charges }, settings.round_off_to);
     } catch (error) {
       throw new BadRequestException({ message: (error as Error).message, details: { code: 'INVALID_AMOUNT' } });
     }
 
+    // discount_total = line (item) discounts only; other_discounts = the additional discount, already inside the lines' taxable value.
+    const spread = shares.reduce((acc, x) => acc.plus(x), D(0));
+
+    totals = { ...totals, discount_total: money(D(totals.discount_total).minus(spread)), other_discounts: money(spread) };
+
+    return { dto, settings, location, date, year, customer, interState, built, shares, totals };
+  }
+
+  /** Live totals for the entry screen ("Quotation Summary"): priced lines with item name / HSN / unit, totals and GST by rate. Saves nothing. */
+  async preview(auth: BusinessAuthUser, input: SalesDocumentInput) {
+    return inRolledBackTransaction(this.sequelize, async (t) => {
+      const p = await this.price(auth, input, t);
+      const ids = [...new Set(p.built.map((b) => b.row.item_master_id as string))];
+      const facts = await this.sequelize.query<Row>(
+        `SELECT im.id, im.item_name, im.item_print_name, im.item_master_product_code, h.item_hsn, u.item_unit_name
+           FROM inventorymgmt.item_master im
+           LEFT JOIN inventorymgmt.item_hsn h ON h.business_id = im.business_id AND h.id = im.item_hsn_id
+           LEFT JOIN inventorymgmt.item_unit u ON u.business_id = im.business_id AND u.id = im.item_unit_id
+          WHERE im.business_id = $1 AND im.id = ANY($2::uuid[])`,
+        { bind: [auth.businessId, ids], type: QueryTypes.SELECT, transaction: t },
+      );
+      const factOf = new Map(facts.map((f) => [f.id as string, f]));
+      const lines = p.built.map((b, i) => {
+        const { id: _id, ...fact } = factOf.get(b.row.item_master_id as string) ?? {};
+
+        return { ...b.row, ...fact, gross: b.tax.gross, additional_discount_share: money(p.shares[i]) } as Row;
+      });
+
+      return {
+        [`${this.cfg.stem}_date`]: p.date,
+        ...Object.fromEntries(SALES_DOC_EXTRA_COLUMNS[this.type].map((c) => [c, p.dto[c] ?? null])),
+        customer_master_id: p.customer?.id ?? null,
+        customer_name: p.customer?.customer_name ?? p.dto.customer_name ?? null,
+        customer_gstin: p.customer?.customer_gstin ?? null,
+        is_inter_state: p.interState,
+        price_includes_tax: p.settings.price_includes_tax,
+        financial_year: p.year.fy_label,
+        lines,
+        totals: p.totals,
+        tax_summary: taxSummary(lines),
+        item_count: lines.length,
+        total_qty: lines.reduce((acc, l) => acc.plus(l.item_qty as string), D(0)).toFixed(3),
+      };
+    });
+  }
+
+  protected async save(auth: BusinessAuthUser, existing: Row | null, input: SalesDocumentInput, t: Transaction): Promise<string> {
+    const { stem, table } = this.cfg;
+    const { dto, settings, location, date, year, customer, interState, built, totals } = await this.price(auth, input, t);
     const values: Row = {
       location_master_id: location.id,
       financial_year_id: year.id,
@@ -316,7 +459,7 @@ export abstract class SalesDocumentService {
       await this.sequelize.query(`DELETE FROM salesmgmt.${table}_details WHERE business_id = $1 AND ${table}_id = $2`, { bind: [auth.businessId, id], transaction: t });
     } else {
       values[`${table}_code`] = await nextBusinessCode(this.sequelize, t, `salesmgmt.${table}`, `${table}_code`, auth.businessId);
-      values[`${stem}_num`] = await nextDocNo(this.sequelize, t, `salesmgmt.${table}`, auth.businessId, year.id, this.cfg.prefix, year.fy_label);
+      values[`${stem}_num`] = await nextDocNo(this.sequelize, t, `salesmgmt.${table}`, auth.businessId, year.id, this.cfg.prefix, salesDocYear(year.fy_label));
 
       const cols = Object.keys(values);
       const [row] = await this.sequelize.query<{ id: string }>(
@@ -328,6 +471,7 @@ export abstract class SalesDocumentService {
     }
 
     await this.insertLines(auth.businessId, id, built.map((b) => b.row), t);
+    await this.afterSave(auth, id, existing, dto, t);
 
     return id;
   }
@@ -346,7 +490,7 @@ export abstract class SalesDocumentService {
     }
   }
 
-  private async postInTransaction(auth: BusinessAuthUser, id: string, t: Transaction): Promise<StockWarning[]> {
+  protected async postInTransaction(auth: BusinessAuthUser, id: string, t: Transaction): Promise<SalesDocWarning[]> {
     const h = await this.header(auth.businessId, id, t);
     const { stem, table } = this.cfg;
 
@@ -365,18 +509,10 @@ export abstract class SalesDocumentService {
 
     if (!lines.length) throw new BadRequestException({ message: 'Add at least one line before posting', details: { code: 'NO_LINES' } });
 
-    let warnings: StockWarning[] = [];
+    let warnings: SalesDocWarning[] = [];
     let stockPosted = false;
 
-    if (this.type === 'sales_order') {
-      for (const l of lines) {
-        await this.sequelize.query(
-          `INSERT INTO inventorymgmt.stock_reservation (business_id, location_master_id, item_master_id, item_child_barcode_id, reserved_qty, source_doc_type, source_doc_id, source_line_id, expires_at, created_by)
-           VALUES ($1, $2, $3, $4, $5, 'sales_order', $6, $7, $8, $9)`,
-          { bind: [auth.businessId, location.id, l.item_master_id, l.item_child_barcode_id ?? null, l.item_qty, id, l.id, h.expected_delivery_date ?? null, auth.actorId], transaction: t },
-        );
-      }
-    }
+    if (this.type === 'sales_order') warnings = await this.reserve(auth, h, location.id, lines, t);
 
     if (this.type === 'sales_delivery_challan') {
       // Pick lots now (stock may have changed since the draft), then move stock out.
@@ -427,6 +563,11 @@ export abstract class SalesDocumentService {
 
       warnings = result.warnings;
       stockPosted = result.movements.some((m) => m.item_child_barcode_id);
+
+      // The goods the order was holding have now left.
+      const orderId = await this.sales.rootOrderId(auth.businessId, h.source_doc_type as string | null, h.source_doc_id as string | null, t);
+
+      if (orderId) await this.sales.fulfilOrderReservations(auth.businessId, orderId, t);
     }
 
     await this.sequelize.query(
@@ -434,6 +575,63 @@ export abstract class SalesDocumentService {
         WHERE business_id = $1 AND id = $2`,
       { bind: [auth.businessId, id, auth.actorId, stockPosted], transaction: t },
     );
+
+    return [...warnings, ...(await this.afterPost(auth, h, t))];
+  }
+
+  /**
+   * "Stock Reserved": each stock-tracked line reserves what is still free at the location (on hand − other active
+   * reservations), never more, so availability cannot go negative. A line that cannot be covered in full is a
+   * backorder: it reserves the part in stock and is reported as RESERVATION_SHORT. Reservations lapse at the end of
+   * the expected delivery date (IST). Items are locked one by one in a fixed order so two orders cannot both take
+   * the last units.
+   */
+  private async reserve(auth: BusinessAuthUser, h: Row, locationId: string, lines: Row[], t: Transaction): Promise<SalesDocWarning[]> {
+    const facts = await this.sequelize.query<{ id: string; item_name: string; tracked: boolean }>(
+      `SELECT im.id, im.item_name, (it.is_stock_tracked AND im.item_structure <> 'bundle') AS tracked
+         FROM inventorymgmt.item_master im JOIN inventorymgmt.item_type it ON it.business_id = im.business_id AND it.id = im.item_type_id
+        WHERE im.business_id = $1 AND im.id = ANY($2::uuid[])`,
+      { bind: [auth.businessId, [...new Set(lines.map((l) => l.item_master_id as string))]], type: QueryTypes.SELECT, transaction: t },
+    );
+    const factOf = new Map(facts.map((f) => [f.id, f]));
+    const trackedIds = [...new Set(lines.map((l) => l.item_master_id as string).filter((i) => factOf.get(i)?.tracked))].sort();
+
+    for (const itemId of trackedIds) {
+      await this.sequelize.query('SELECT pg_advisory_xact_lock(hashtext($1))', { bind: [`reserve:${auth.businessId}:${locationId}:${itemId}`], type: QueryTypes.SELECT, transaction: t });
+    }
+
+    const avail = await this.sales.availability(auth.businessId, locationId, trackedIds, h.id as string, t);
+    const free = new Map(trackedIds.map((i) => [i, Decimal.max(D(avail.get(i)?.available), 0)]));
+    const warnings: SalesDocWarning[] = [];
+
+    for (const l of lines) {
+      const itemId = l.item_master_id as string;
+
+      if (!factOf.get(itemId)?.tracked) continue;
+
+      const wanted = D(l.item_qty as string);
+      const take = Decimal.min(wanted, free.get(itemId)!);
+
+      free.set(itemId, free.get(itemId)!.minus(take));
+      if (take.lt(wanted)) {
+        warnings.push({
+          code: 'RESERVATION_SHORT',
+          message: `Line ${l.line_no}: ${factOf.get(itemId)!.item_name} — reserved ${take.toFixed(3)} of ${wanted.toFixed(3)}; ${wanted.minus(take).toFixed(3)} on backorder`,
+          line_no: l.line_no,
+          item_master_id: itemId,
+          ordered_qty: wanted.toFixed(3),
+          reserved_qty: take.toFixed(3),
+          short_qty: wanted.minus(take).toFixed(3),
+        });
+      }
+      if (take.lte(0)) continue;
+
+      await this.sequelize.query(
+        `INSERT INTO inventorymgmt.stock_reservation (business_id, location_master_id, item_master_id, item_child_barcode_id, reserved_qty, source_doc_type, source_doc_id, source_line_id, expires_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, 'sales_order', $6, $7, CASE WHEN $8::date IS NULL THEN NULL ELSE (($8::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata') END, $9)`,
+        { bind: [auth.businessId, locationId, itemId, l.item_child_barcode_id ?? null, take.toFixed(3), h.id, l.id, h.expected_delivery_date ?? null, auth.actorId], transaction: t },
+      );
+    }
 
     return warnings;
   }

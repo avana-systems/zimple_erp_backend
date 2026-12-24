@@ -21,6 +21,8 @@ export interface IssueCreditNote {
   amount: string;
   source_doc_type: 'sales_return' | 'manual' | 'adjustment';
   source_doc_id: string | null;
+  /** Overrides sales_setting.credit_note_validity_days. */
+  validity_days?: number;
 }
 
 /** Credit notes / sales adjustments (SRD 3.22): store credit redeemed as a payment mode at the POS. */
@@ -99,13 +101,31 @@ export class CreditNoteService {
     });
   }
 
+  /** The number the next credit note will get (not reserved), and its default expiry for a note dated `date`. */
+  async peekNext(businessId: string, date: string) {
+    const settings = await this.sales.settings(businessId);
+    const [{ next }] = await this.sequelize.query<{ next: number }>(
+      'SELECT COALESCE(max(credit_note_code), 0)::int + 1 AS next FROM salesmgmt.credit_note WHERE business_id = $1',
+      { bind: [businessId], type: QueryTypes.SELECT },
+    );
+    const validUntil = new Date(`${date}T00:00:00Z`);
+
+    validUntil.setUTCDate(validUntil.getUTCDate() + settings.credit_note_validity_days);
+
+    return {
+      credit_note_no_preview: `${settings.credit_note_prefix}/${String(next).padStart(6, '0')}`,
+      validity_days: settings.credit_note_validity_days,
+      valid_until: validUntil.toISOString().slice(0, 10),
+    };
+  }
+
   /** Issues a credit note inside the caller's transaction (sales returns use this). */
   async issue(auth: BusinessAuthUser, i: IssueCreditNote, transaction: Transaction): Promise<CreditNoteModel> {
     const settings = await this.sales.settings(auth.businessId, transaction);
     const code = await nextBusinessCode(this.sequelize, transaction, 'salesmgmt.credit_note', 'credit_note_code', auth.businessId);
     const validUntil = new Date(`${i.date}T00:00:00Z`);
 
-    validUntil.setUTCDate(validUntil.getUTCDate() + settings.credit_note_validity_days);
+    validUntil.setUTCDate(validUntil.getUTCDate() + (i.validity_days ?? settings.credit_note_validity_days));
 
     return this.notes.create(
       {

@@ -1,5 +1,5 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsIn, IsInt, IsNumberString, IsOptional, Matches, Max, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsNumberString, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 
 export class UpdateSalesSettingDto {
   @ApiPropertyOptional({ description: 'Sale rates include GST' }) @IsOptional() @IsBoolean() price_includes_tax?: boolean;
@@ -8,10 +8,12 @@ export class UpdateSalesSettingDto {
   @ApiPropertyOptional({ example: '1.00', description: '0 = no rounding' }) @IsOptional() @IsNumberString() round_off_to?: string;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() allow_credit_sales?: boolean;
   @ApiPropertyOptional({ description: 'Bills need an open cashier shift on the counter' }) @IsOptional() @IsBoolean() require_open_shift?: boolean;
-  @ApiPropertyOptional({ example: 'INV' }) @IsOptional() @Matches(/^[A-Z0-9-]{1,10}$/) bill_number_prefix?: string;
-  @ApiPropertyOptional({ example: 'SR' }) @IsOptional() @Matches(/^[A-Z0-9-]{1,10}$/) return_number_prefix?: string;
+  @ApiPropertyOptional({ example: 'INV', description: 'Up to 4 characters: numbers are <PREFIX>/26-27/00001, at most the 16 characters an e-invoice allows' }) @IsOptional() @Matches(/^[A-Z][A-Z0-9-]{0,3}$/, { message: 'bill_number_prefix must be 1-4 characters (A-Z, 0-9, -), starting with a letter' }) bill_number_prefix?: string;
+  @ApiPropertyOptional({ example: 'SR', description: 'Up to 4 characters: numbers are <PREFIX>/26-27/00001, at most the 16 characters an e-invoice allows' }) @IsOptional() @Matches(/^[A-Z][A-Z0-9-]{0,3}$/, { message: 'return_number_prefix must be 1-4 characters (A-Z, 0-9, -), starting with a letter' }) return_number_prefix?: string;
   @ApiPropertyOptional({ example: 'CN' }) @IsOptional() @Matches(/^[A-Z0-9-]{1,10}$/) credit_note_prefix?: string;
   @ApiPropertyOptional({ example: 365 }) @IsOptional() @IsInt() @Min(1) @Max(3650) credit_note_validity_days?: number;
+  @ApiPropertyOptional({ example: 14, description: 'Default quotation validity: valid until = quotation date + this many days' }) @IsOptional() @IsInt() @Min(1) @Max(365) quotation_validity_days?: number;
+  @ApiPropertyOptional({ example: 'Prices valid for 14 days. Delivery within 3 business days.', description: 'Default terms & notes for a new quotation' }) @IsOptional() @IsString() @MaxLength(1000) quotation_terms?: string;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() allow_sale_above_mrp?: boolean;
   @ApiPropertyOptional({ description: 'Read weighing-scale labels (prefix + PLU + weight/price + check digit)' }) @IsOptional() @IsBoolean() scale_barcode_enabled?: boolean;
   @ApiPropertyOptional({ example: '21,22' }) @IsOptional() @Matches(/^\d{2}(,\d{2})*$/) scale_barcode_prefixes?: string;
@@ -31,6 +33,8 @@ export const SALES_SETTING_EDITABLE = [
   'return_number_prefix',
   'credit_note_prefix',
   'credit_note_validity_days',
+  'quotation_validity_days',
+  'quotation_terms',
   'allow_sale_above_mrp',
   'scale_barcode_enabled',
   'scale_barcode_prefixes',

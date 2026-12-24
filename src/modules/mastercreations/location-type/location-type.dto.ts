@@ -1,22 +1,24 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsInt, IsNotEmpty, IsOptional, IsString, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 
+/** "Create New Location Type" panel of the Branch Creation & Edit screen. */
 export class CreateLocationTypeDto {
-  @ApiProperty({ example: 'Dark Store' })
+  @ApiProperty({ example: 'Dark Store', description: 'e.g. Warehouse/Godown, SalePoint, Store, Office, Manufacturing Facility; unique in the business' })
   @Transform(trim)
   @IsString()
   @IsNotEmpty()
   @MaxLength(80)
   location_type_name!: string;
 
-  @ApiPropertyOptional({ example: 'Online order fulfilment only' })
-  @IsOptional()
+  @ApiProperty({ example: 'Online order fulfilment only', description: 'Operational purpose of this location type' })
+  @Transform(trim)
   @IsString()
+  @IsNotEmpty()
   @MaxLength(255)
-  purpose?: string;
+  purpose!: string;
 
   @ApiPropertyOptional({ default: false })
   @IsOptional()
@@ -38,16 +40,17 @@ export class CreateLocationTypeDto {
   @IsBoolean()
   is_production_permitted?: boolean;
 
-  @ApiPropertyOptional({ description: 'Max employees at a location of this type; omit for no limit' })
+  @ApiPropertyOptional({ example: 0, description: 'Max employees at one location of this type; 0 or omitted = no limit' })
   @IsOptional()
   @IsInt()
-  @Min(1)
+  @Min(0)
+  @Max(100000)
   employee_limit?: number;
-}
 
-export class UpdateLocationTypeDto extends PartialType(CreateLocationTypeDto) {
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ default: true, description: '"Active Status: Is Active"' })
   @IsOptional()
   @IsBoolean()
   is_active?: boolean;
 }
+
+export class UpdateLocationTypeDto extends PartialType(CreateLocationTypeDto) {}

@@ -1,8 +1,10 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { QueryTypes } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
-import { peekDocNo } from '../../../common/utils/doc-number.util';
+import { EinvoiceConfig } from '../../../config/einvoice.config';
+import { peekDocNo, salesDocYear } from '../../../common/utils/doc-number.util';
 import { todayIst } from '../../../common/utils/document-status.util';
 import { D, money } from '../../../common/utils/money.util';
 import { toE164 } from '../../../common/utils/phone.util';
@@ -26,6 +28,7 @@ export class PosService {
     private readonly sales: SalesContextService,
     private readonly posting: PostingContextService,
     private readonly schemes: SalesSchemeService,
+    private readonly config: ConfigService,
   ) {}
 
   /**
@@ -46,8 +49,10 @@ export class PosService {
           WHERE business_id = $1 AND legal_entity_master_id = $2 AND $3::date BETWEEN start_date AND end_date`,
         { bind: [businessId, location.legal_entity_master_id, today], type: QueryTypes.SELECT },
       ),
-      this.sequelize.query<{ id: string; gstin: string; is_active: boolean; einvoice_enabled: boolean; ewaybill_enabled: boolean; effective_from: string; effective_to: string | null }>(
-        `SELECT g.id, g.gstin, g.is_active, g.einvoice_enabled, g.ewaybill_enabled, g.effective_from, g.effective_to
+      this.sequelize.query<{ id: string; gstin: string; is_active: boolean; einvoice_enabled: boolean; ewaybill_enabled: boolean; effective_from: string; effective_to: string | null; has_einvoice_credentials: boolean; last_irn_at: string | null }>(
+        `SELECT g.id, g.gstin, g.is_active, g.einvoice_enabled, g.ewaybill_enabled, g.effective_from, g.effective_to,
+                (g.einvoice_username IS NOT NULL AND g.einvoice_password_enc IS NOT NULL) AS has_einvoice_credentials,
+                (SELECT max(e.created_at) FROM salesmgmt.einvoice_log e WHERE e.business_id = g.business_id AND e.gstin = g.gstin AND e.status IN ('success', 'dry_run')) AS last_irn_at
            FROM mastercreations.location_master l JOIN mastercreations.gst_registration g ON g.business_id = l.business_id AND g.id = l.gst_registration_id
           WHERE l.business_id = $1 AND l.id = $2`,
         { bind: [businessId, location.id], type: QueryTypes.SELECT },
@@ -121,13 +126,13 @@ export class PosService {
       location: { id: location.id, location_name: location.location_name, state_code: location.state_code },
       financial_year: year ? { id: year.id, fy_label: year.fy_label, status: year.status, quarter, quarter_label: `Q${quarter}` } : null,
       bill_no: {
-        next_bill_num: year ? await peekDocNo(this.sequelize, 'salesmgmt.sales_register', businessId, year.id, settings.bill_number_prefix, year.fy_label) : null,
+        next_bill_num: year ? await peekDocNo(this.sequelize, 'salesmgmt.sales_register', businessId, year.id, settings.bill_number_prefix, salesDocYear(year.fy_label)) : null,
         /** The number is given on save; another counter saving first moves it on. */
         reserved: false,
       },
       gst: gst ? { gst_registration_id: gst.id, gstin: gst.gstin, active: gstActive, einvoice_enabled: gst.einvoice_enabled, ewaybill_enabled: gst.ewaybill_enabled } : null,
-      /** No GST Suvidha Provider is connected yet: IRNs / e-way bills are recorded with PUT /sales-registers/:id/einvoice. */
-      gsp: { configured: false, provider: null, last_synced_at: null },
+      /** E-invoice (IRP) link: provider "nic" sends to the portal, "dry_run" simulates IRNs until NIC API credentials are set; configured also needs this GSTIN's portal user. */
+      gsp: this.einvoiceStatus(gst),
       operator: { principal: auth.principal, actor_id: auth.actorId, name: person?.name ?? null, employee_master_code: person?.code ?? null },
       counter: counter
         ? {
@@ -155,6 +160,18 @@ export class PosService {
       quick_pick_groups: groups,
       can_bill: blockers.length === 0,
       blockers,
+    };
+  }
+
+  /** The "E-Invoice Sync" badge: which IRP link is active and whether this GSTIN can send to it. */
+  private einvoiceStatus(gst: { einvoice_enabled: boolean; has_einvoice_credentials: boolean; last_irn_at: string | null } | undefined) {
+    const provider = this.config.get<EinvoiceConfig>('einvoice')?.provider ?? 'dry_run';
+
+    return {
+      provider,
+      configured: !!gst?.einvoice_enabled && (provider === 'dry_run' || gst.has_einvoice_credentials),
+      credentials_saved: !!gst?.has_einvoice_credentials,
+      last_synced_at: gst?.last_irn_at ?? null,
     };
   }
 

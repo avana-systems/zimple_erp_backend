@@ -48,6 +48,9 @@ export class SalesQuotationRegisterModel extends BusinessBaseModel<ISalesQuotati
   @Column({ type: DataType.DATEONLY, allowNull: true })
   declare valid_until: string | null;
 
+  @Column({ type: DataType.STRING(50), allowNull: true })
+  declare reference_no: string | null;
+
   @Column({ type: DataType.DECIMAL(18, 2), allowNull: true })
   declare bill_total: string;
 

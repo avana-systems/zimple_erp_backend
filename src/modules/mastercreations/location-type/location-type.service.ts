@@ -1,11 +1,12 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
-import { Transaction } from 'sequelize';
+import { QueryTypes, Transaction } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { nextBusinessCode } from '../../../common/utils/business-code.util';
 import { CentralDataLocationTypeService } from '../../main/central-data-location-type/central-data-location-type.service';
 import { CreateLocationTypeDto, UpdateLocationTypeDto } from './location-type.dto';
+import { locationTag } from './location-type.interface';
 import { LocationTypeModel } from './location-type.model';
 
 @Injectable()
@@ -43,6 +44,21 @@ export class LocationTypeService {
     return this.typeModel.findAll({ where: { business_id: businessId }, order: [['location_type_code', 'ASC']] });
   }
 
+  /** "Location Type *" dropdown: each type with its badge and how many active locations use it. */
+  async listWithUsage(businessId: string) {
+    const [types, counts] = await Promise.all([
+      this.list(businessId),
+      this.sequelize.query<{ location_type_id: string; n: number }>(
+        `SELECT location_type_id, count(*)::int AS n FROM mastercreations.location_master
+          WHERE business_id = $1 AND is_active GROUP BY location_type_id`,
+        { bind: [businessId], type: QueryTypes.SELECT },
+      ),
+    ]);
+    const used = new Map(counts.map((c) => [c.location_type_id, c.n]));
+
+    return types.map((t) => ({ ...t.toJSON(), location_tag: locationTag(t), active_locations: used.get(t.id) ?? 0 }));
+  }
+
   async get(businessId: string, id: string, transaction?: Transaction): Promise<LocationTypeModel> {
     const type = await this.typeModel.findOne({ where: { business_id: businessId, id }, transaction });
 
@@ -56,10 +72,13 @@ export class LocationTypeService {
   }
 
   create(auth: BusinessAuthUser, dto: CreateLocationTypeDto): Promise<LocationTypeModel> {
-    return this.sequelize.transaction(async (transaction) =>
-      this.typeModel.create(
+    return this.sequelize.transaction(async (transaction) => {
+      await this.assertNameFree(auth.businessId, dto.location_type_name, null, transaction);
+
+      return this.typeModel.create(
         {
           ...dto,
+          employee_limit: this.limit(dto.employee_limit) ?? null,
           business_id: auth.businessId,
           location_type_code: await nextBusinessCode(
             this.sequelize, transaction, 'mastercreations.location_type', 'location_type_code', auth.businessId,
@@ -67,13 +86,41 @@ export class LocationTypeService {
           created_by: auth.actorId,
         },
         { transaction },
-      ),
-    );
+      );
+    });
   }
 
   async update(auth: BusinessAuthUser, id: string, dto: UpdateLocationTypeDto): Promise<LocationTypeModel> {
-    const type = await this.get(auth.businessId, id);
+    return this.sequelize.transaction(async (transaction) => {
+      const type = await this.get(auth.businessId, id, transaction);
 
-    return type.update({ ...dto, updated_by: auth.actorId });
+      if (dto.location_type_name !== undefined) await this.assertNameFree(auth.businessId, dto.location_type_name, id, transaction);
+
+      return type.update(
+        { ...dto, ...(dto.employee_limit !== undefined && { employee_limit: this.limit(dto.employee_limit) }), updated_by: auth.actorId },
+        { transaction },
+      );
+    });
+  }
+
+  /** The screen's "Employee Limit" starts at 0, meaning no limit (the employee check treats null as unlimited). */
+  private limit(value: number | undefined): number | null | undefined {
+    return value === undefined ? undefined : value > 0 ? value : null;
+  }
+
+  /** Names are unique per business, case-insensitively (the DB constraint is case-sensitive). */
+  private async assertNameFree(businessId: string, name: string, exceptId: string | null, transaction: Transaction) {
+    const [other] = await this.sequelize.query<{ id: string; location_type_name: string }>(
+      `SELECT id, location_type_name FROM mastercreations.location_type
+        WHERE business_id = $1 AND lower(location_type_name) = lower($2) AND ($3::uuid IS NULL OR id <> $3::uuid)`,
+      { bind: [businessId, name.trim(), exceptId], type: QueryTypes.SELECT, transaction },
+    );
+
+    if (other) {
+      throw new ConflictException({
+        message: `Location type "${other.location_type_name}" already exists`,
+        details: { code: 'LOCATION_TYPE_NAME_TAKEN', field: 'location_type_name', existing_id: other.id },
+      });
+    }
   }
 }

@@ -20,8 +20,13 @@ const SEQUELIZE_ERROR_MAP: Record<string, ErrorShape> = {
     message: 'Foreign Key Constraint Error',
     details: 'Referenced record does not exist',
   },
-  SequelizeConnectionError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Connection Error' },
-  SequelizeConnectionRefusedError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Connection Refused' },
+  // Could not open a connection (after the query retries): nothing ran, safe to retry.
+  SequelizeConnectionError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Connection Error', details: { code: 'DB_CONNECTION_FAILED' } },
+  SequelizeConnectionRefusedError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Connection Refused', details: { code: 'DB_CONNECTION_FAILED' } },
+  SequelizeConnectionTimedOutError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Connection Error', details: { code: 'DB_CONNECTION_FAILED' } },
+  SequelizeHostNotReachableError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Connection Error', details: { code: 'DB_CONNECTION_FAILED' } },
+  // Every pooled connection stayed busy for the acquire timeout.
+  SequelizeConnectionAcquireTimeoutError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database busy, please retry', details: { code: 'DB_POOL_EXHAUSTED' } },
   SequelizeHostNotFoundError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Host Not Found' },
   SequelizeAccessDeniedError: { status: HttpStatus.SERVICE_UNAVAILABLE, message: 'Database Access Denied' },
 };
@@ -112,6 +117,12 @@ export class AllExceptionsFilter implements ExceptionFilter {
       const busy = RETRYABLE_SQLSTATES[sqlState(exception) ?? ''];
 
       if (busy) return busy;
+
+      // pg gives no code for a pooled client whose socket already failed ("Client has encountered a connection error and is not queryable"),
+      // nor for its client-side query_timeout (no answer: dead socket, dropped by hardenPgClient).
+      if (/connection error and is not queryable|Client was closed and is not queryable|Connection terminated|Query read timeout/i.test(`${exception.message} ${(exception as { parent?: { message?: string } }).parent?.message ?? ''}`)) {
+        return RETRYABLE_SQLSTATES.ECONNRESET;
+      }
 
       const mapped = SEQUELIZE_ERROR_MAP[exception.name];
 

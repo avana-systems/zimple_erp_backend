@@ -210,6 +210,9 @@ export class CustomerMasterController {
     origin_location: { id: 'a71e…', location_master_code: 1, location_name: 'Connaught Place Main Warehouse', state_code: '07' },
     created_by_name: 'Rajesh Sharma',
     updated_by_name: 'Rajesh Sharma',
+    last_updated_at: '2026-12-11T05:54:00.000Z',
+    last_updated_by_name: 'Rajesh Sharma',
+    loyalty: { tier: 'gold', tier_label: 'Gold', points: 1840, redeemable_value: '1840.00', can_redeem: true, program_enabled: true, birthday_multiplier: '2.00' },
     last_activity: { sale_date_time: '2026-12-09T05:54:00.000Z', bill_num: 'B-1042', counter_name: 'POS Counter #02', location_name: 'Connaught Place Main Warehouse' },
     credit_account: { id: 'c0d2…', accounts_master_code: 40291, acc_name: 'Anjali Agarwal (Customer #421)' },
     credit_health: {

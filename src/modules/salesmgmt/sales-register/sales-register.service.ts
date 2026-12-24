@@ -6,7 +6,7 @@ import { ActorPermissionService } from '../../../common/auth/actor-permission.se
 import { BusinessAuthUser } from '../../../common/auth/auth-user.interface';
 import { CancelDocumentDto } from '../../../common/dto/cancel-document.dto';
 import { nextBusinessCode } from '../../../common/utils/business-code.util';
-import { nextDocNo } from '../../../common/utils/doc-number.util';
+import { nextDocNo, salesDocYear } from '../../../common/utils/doc-number.util';
 import { todayIst } from '../../../common/utils/document-status.util';
 import { D, Decimal, money, qty } from '../../../common/utils/money.util';
 import { SqlWhere, sqlPage } from '../../../common/utils/sql-page.util';
@@ -34,6 +34,7 @@ import {
   UpdateStatusControlDto,
 } from './sales-register.dto';
 import { SalesRegisterDetailsModel, SalesRegisterModel, SalesRegisterMopModel, SalesRegisterStatusControlModel } from './sales-register.model';
+import { inRolledBackTransaction } from '../../../common/utils/transaction.util';
 
 /** Source document tables a bill can be made from. */
 export const SALES_SOURCE_TABLE: Record<string, { table: string; label: string }> = {
@@ -88,6 +89,12 @@ interface PricedBill {
   blockers: { code: string; message: string }[];
   factOf: Map<string, ItemFacts>;
   lotOf: Map<string, { id: string; batch_no: string | null; expiry_date: string | null }>;
+}
+
+/** Order advances a bill consumes ("Advance Recd" on the sales order), oldest first. */
+interface AdvancePlan {
+  rows: { id: string; receipt_no: string; mode_of_payment_id: string; mop_account_id: string | null; amount: Decimal }[];
+  total: Decimal;
 }
 
 interface PaymentPlan {
@@ -305,21 +312,20 @@ export class SalesRegisterService {
    * What would block the save (no open shift, coupon not valid, payment short) comes back in `blockers`.
    */
   async preview(auth: BusinessAuthUser, dto: CreateSalesBillDto) {
-    const transaction = await this.sequelize.transaction();
-
-    try {
+    return inRolledBackTransaction(this.sequelize, async (transaction) => {
       const p = await this.price(auth, dto, transaction, 'preview');
       const total = D(p.totals.total_amount);
       const blockers = [...p.blockers];
-      let tendered = new Decimal(0);
+      const advance = await this.planAdvances(auth.businessId, p.source, p.customer?.id ?? null, total, transaction);
+      let tendered = advance.total;
       let change = new Decimal(0);
       let loyaltyPaid = new Decimal(0);
 
       if (dto.payments?.length) {
         try {
-          const plan = await this.planPayments(auth, dto.payments, total, p.customer?.id ?? null, p.shiftId, false, transaction);
+          const plan = await this.planPayments(auth, dto.payments, total.minus(advance.total), p.customer?.id ?? null, p.shiftId, false, transaction);
 
-          tendered = plan.paid;
+          tendered = plan.paid.plus(advance.total);
           change = plan.change;
           loyaltyPaid = D(plan.loyalty?.amount ?? 0);
         } catch (error) {
@@ -393,6 +399,10 @@ export class SalesRegisterService {
         })),
         promotions: p.promotions,
         coupon: p.coupon,
+        /** Order advances this bill will adjust automatically (no payment row to send for them). */
+        advance_adjusted: money(advance.total),
+        advances: advance.rows.map((a) => ({ sales_order_advance_id: a.id, receipt_no: a.receipt_no, amount: money(a.amount) })),
+        payable_after_advance: money(total.minus(advance.total)),
         item_count: p.built.length,
         unit_count: qty(unitTotal),
         /** "Free Promotional Qty" / "Total Billed Units": free units are inside unit_count. */
@@ -405,9 +415,7 @@ export class SalesRegisterService {
         can_save: blockers.length === 0,
         blockers,
       };
-    } finally {
-      await transaction.rollback();
-    }
+    });
   }
 
   /** Record e-invoice (IRN / ack / signed QR) and e-way bill details from the IRP, until a GSP is connected. */
@@ -442,27 +450,30 @@ export class SalesRegisterService {
   }
 
   async collectPayment(auth: BusinessAuthUser, id: string, dto: CollectPaymentDto) {
-    await this.sequelize.transaction(async (transaction) => {
-      const bill = await this.bill(auth.businessId, id, transaction);
-
-      if (bill.status !== 'posted') throw new ConflictException({ message: 'Bill is cancelled', details: { code: 'INVALID_DOCUMENT_STATUS' } });
-      if (D(bill.balance_due).lte(0)) throw new ConflictException({ message: 'Bill is fully paid', details: { code: 'ALREADY_PAID' } });
-
-      const shiftId = dto.counter_master_id ? (await this.sales.openShift(auth.businessId, dto.counter_master_id, bill.location_master_id, transaction)).id : null;
-      const plan = await this.planPayments(auth, dto.payments, D(bill.balance_due), bill.customer_master_id, shiftId, true, transaction);
-
-      await this.applyPayments(auth, bill.id, plan, transaction);
-
-      const paid = D(bill.paid_amount).plus(Decimal.min(plan.paid, bill.balance_due));
-      const balance = D(bill.total_amount).minus(paid);
-
-      await bill.update(
-        { paid_amount: money(paid), balance_due: money(balance), payment_status: balance.lte(0) ? 'paid' : 'partial', updated_by: auth.actorId },
-        { transaction },
-      );
-    });
+    await this.sequelize.transaction((transaction) => this.collectPaymentInTransaction(auth, id, dto, transaction));
 
     return this.getDetail(auth.businessId, id);
+  }
+
+  /** Collection against a credit / part-paid bill inside the caller's transaction (a return's Khata adjustment uses this). */
+  async collectPaymentInTransaction(auth: BusinessAuthUser, id: string, dto: CollectPaymentDto, transaction: Transaction): Promise<void> {
+    const bill = await this.bill(auth.businessId, id, transaction);
+
+    if (bill.status !== 'posted') throw new ConflictException({ message: 'Bill is cancelled', details: { code: 'INVALID_DOCUMENT_STATUS' } });
+    if (D(bill.balance_due).lte(0)) throw new ConflictException({ message: 'Bill is fully paid', details: { code: 'ALREADY_PAID' } });
+
+    const shiftId = dto.counter_master_id ? (await this.sales.openShift(auth.businessId, dto.counter_master_id, bill.location_master_id, transaction)).id : null;
+    const plan = await this.planPayments(auth, dto.payments, D(bill.balance_due), bill.customer_master_id, shiftId, true, transaction);
+
+    await this.applyPayments(auth, bill.id, plan, transaction);
+
+    const paid = D(bill.paid_amount).plus(Decimal.min(plan.paid, bill.balance_due));
+    const balance = D(bill.total_amount).minus(paid);
+
+    await bill.update(
+      { paid_amount: money(paid), balance_due: money(balance), payment_status: balance.lte(0) ? 'paid' : 'partial', updated_by: auth.actorId },
+      { transaction },
+    );
   }
 
   async updateStatusControl(auth: BusinessAuthUser, id: string, dto: UpdateStatusControlDto) {
@@ -513,6 +524,12 @@ export class SalesRegisterService {
       const bill = await this.bill(auth.businessId, id, transaction);
 
       if (bill.status !== 'posted') throw new ConflictException({ message: 'Bill is already cancelled', details: { code: 'INVALID_DOCUMENT_STATUS' } });
+      if (bill.einvoice_status === 'generated') {
+        throw new ConflictException({
+          message: 'This bill has an active IRN: cancel it at the IRP first (POST /einvoice/sales-registers/:id/cancel, within 24 hours)',
+          details: { code: 'IRN_ACTIVE', irn: bill.irn },
+        });
+      }
 
       await this.sales.assertDayOpen(auth.businessId, bill.location_master_id, bill.business_date, transaction);
 
@@ -551,13 +568,20 @@ export class SalesRegisterService {
           `UPDATE salesmgmt.${source.table} SET converted_doc_type = NULL, converted_doc_id = NULL, updated_at = now() WHERE business_id = $1 AND id = $2`,
           { bind: [auth.businessId, bill.source_doc_id], transaction },
         );
-        if (bill.source_doc_type === 'sales_order') {
-          await this.sequelize.query(
-            `UPDATE inventorymgmt.stock_reservation SET status = 'active', fulfilled_qty = 0, updated_at = now()
-              WHERE business_id = $1 AND source_doc_type = 'sales_order' AND source_doc_id = $2 AND status = 'fulfilled'`,
-            { bind: [auth.businessId, bill.source_doc_id], transaction },
-          );
+        // Goods go back to the order — unless a delivery challan (still posted) delivered them.
+        if (bill.source_doc_type !== 'sales_delivery_challan') {
+          const orderId = await this.sales.rootOrderId(auth.businessId, bill.source_doc_type, bill.source_doc_id, transaction);
+
+          if (orderId) await this.sales.reopenOrderReservations(auth.businessId, orderId, transaction);
         }
+        // Advances this bill adjusted are open again for the next bill of the order.
+        await this.sequelize.query(
+          `UPDATE salesmgmt.sales_order_advance a SET adjusted_amount = a.adjusted_amount - m.amount, status = 'received', updated_at = now()
+             FROM (SELECT sales_order_advance_id, sum(mop_id_amount) AS amount FROM salesmgmt.sales_register_mop
+                    WHERE business_id = $1 AND sales_register_id = $2 AND sales_order_advance_id IS NOT NULL GROUP BY 1) m
+            WHERE a.business_id = $1 AND a.id = m.sales_order_advance_id`,
+          { bind: [auth.businessId, id], transaction },
+        );
       }
 
       await bill.update(
@@ -868,8 +892,10 @@ export class SalesRegisterService {
     const { settings, location, year, date, shiftId, source, customer, interState, challanStock, built, totals } = p;
 
     const total = D(totals.total_amount);
-    const plan = await this.planPayments(auth, dto.payments ?? [], total, customer?.id ?? null, shiftId, false, transaction);
-    const paid = Decimal.min(plan.paid, total);
+    // Advances received against the order are applied first; the payments sent cover the rest.
+    const advance = await this.planAdvances(auth.businessId, source, customer?.id ?? null, total, transaction, true);
+    const plan = await this.planPayments(auth, dto.payments ?? [], total.minus(advance.total), customer?.id ?? null, shiftId, false, transaction);
+    const paid = Decimal.min(plan.paid.plus(advance.total), total);
     const balance = total.minus(paid);
 
     if (balance.gt(0)) {
@@ -899,7 +925,7 @@ export class SalesRegisterService {
     }
 
     const code = await nextBusinessCode(this.sequelize, transaction, 'salesmgmt.sales_register', 'sales_register_code', auth.businessId);
-    const billNum = await nextDocNo(this.sequelize, transaction, 'salesmgmt.sales_register', auth.businessId, year.id, settings.bill_number_prefix, year.fy_label);
+    const billNum = await nextDocNo(this.sequelize, transaction, 'salesmgmt.sales_register', auth.businessId, year.id, settings.bill_number_prefix, salesDocYear(year.fy_label));
     const [business] = await this.sequelize.query<{ offline_stock_policy: string }>('SELECT offline_stock_policy FROM mastercreations.business_master WHERE id = $1', {
       bind: [auth.businessId],
       type: QueryTypes.SELECT,
@@ -965,6 +991,7 @@ export class SalesRegisterService {
     );
 
     await this.applyPayments(auth, bill.id, plan, transaction);
+    await this.applyAdvances(auth, bill.id, advance, transaction);
 
     // Stock out of the lots (lines of a delivery challan that already moved stock are skipped).
     const movements: StockMovementInput[] = [];
@@ -1024,13 +1051,10 @@ export class SalesRegisterService {
         `UPDATE salesmgmt.${meta.table} SET converted_doc_type = 'sales_register', converted_doc_id = $3, updated_at = now() WHERE business_id = $1 AND id = $2`,
         { bind: [auth.businessId, source.id, bill.id], transaction },
       );
-      if (source.type === 'sales_order') {
-        await this.sequelize.query(
-          `UPDATE inventorymgmt.stock_reservation SET status = 'fulfilled', fulfilled_qty = reserved_qty, updated_at = now()
-            WHERE business_id = $1 AND source_doc_type = 'sales_order' AND source_doc_id = $2 AND status = 'active'`,
-          { bind: [auth.businessId, source.id], transaction },
-        );
-      }
+      // The order behind the bill (directly, or through a proforma) no longer holds the stock.
+      const orderId = await this.sales.rootOrderId(auth.businessId, source.type, source.id, transaction);
+
+      if (orderId) await this.sales.fulfilOrderReservations(auth.businessId, orderId, transaction);
     }
 
     if (dto.pending_bill_ref) {
@@ -1124,6 +1148,66 @@ export class SalesRegisterService {
     }
 
     return { rows: rows.filter((r) => (r.mop_id_amount as Decimal).gt(0)), paid, change, creditNotes, loyalty };
+  }
+
+  /**
+   * Unadjusted advances of the order behind a bill (same customer), oldest first, up to the bill total.
+   * `lock` takes the advance rows FOR UPDATE (save); preview reads without locking.
+   */
+  private async planAdvances(
+    businessId: string,
+    source: PricedBill['source'],
+    customerId: string | null,
+    total: Decimal,
+    transaction: Transaction,
+    lock = false,
+  ): Promise<AdvancePlan> {
+    const none: AdvancePlan = { rows: [], total: new Decimal(0) };
+
+    if (!source || !customerId) return none;
+
+    const orderId = await this.sales.rootOrderId(businessId, source.type, source.id, transaction);
+
+    if (!orderId) return none;
+
+    const open = await this.sequelize.query<{ id: string; receipt_no: string; mode_of_payment_id: string; mop_account_id: string | null; balance: string }>(
+      `SELECT id, receipt_no, mode_of_payment_id, mop_account_id, (amount - adjusted_amount - refunded_amount)::text AS balance
+         FROM salesmgmt.sales_order_advance
+        WHERE business_id = $1 AND sales_order_register_id = $2 AND customer_master_id = $3 AND status = 'received' AND amount - adjusted_amount - refunded_amount > 0
+        ORDER BY created_at${lock ? ' FOR UPDATE' : ''}`,
+      { bind: [businessId, orderId, customerId], type: QueryTypes.SELECT, transaction },
+    );
+    const rows: AdvancePlan['rows'] = [];
+    let left = total;
+
+    for (const a of open) {
+      if (left.lte(0)) break;
+
+      const take = Decimal.min(left, a.balance);
+
+      rows.push({ id: a.id, receipt_no: a.receipt_no, mode_of_payment_id: a.mode_of_payment_id, mop_account_id: a.mop_account_id, amount: take });
+      left = left.minus(take);
+    }
+
+    return { rows, total: total.minus(left) };
+  }
+
+  /** Records each adjusted advance as a bill payment row (no shift: the money was counted when the advance was taken). */
+  private async applyAdvances(auth: BusinessAuthUser, billId: string, plan: AdvancePlan, transaction: Transaction) {
+    for (const a of plan.rows) {
+      await this.sequelize.query(
+        `INSERT INTO salesmgmt.sales_register_mop (business_id, sales_register_id, mode_of_payment_id, mop_account_id, mop_id_amount, mop_amount_reference_no,
+                cashier_shift_id, is_collection, sales_order_advance_id, created_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, false, $7, now(), $8)`,
+        { bind: [auth.businessId, billId, a.mode_of_payment_id, a.mop_account_id, money(a.amount), a.receipt_no, a.id, auth.actorId], transaction },
+      );
+      await this.sequelize.query(
+        `UPDATE salesmgmt.sales_order_advance SET adjusted_amount = adjusted_amount + $3,
+                status = CASE WHEN adjusted_amount + $3 + refunded_amount >= amount THEN 'adjusted' ELSE 'received' END, updated_at = now(), updated_by = $4
+          WHERE business_id = $1 AND id = $2`,
+        { bind: [auth.businessId, a.id, money(a.amount), auth.actorId], transaction },
+      );
+    }
   }
 
   private async applyPayments(auth: BusinessAuthUser, billId: string, plan: PaymentPlan, transaction: Transaction) {

@@ -169,9 +169,13 @@ export class CashierShiftService {
     const rows = await this.sequelize.query<{ mode_of_payment_id: string; mop_name: string; mop_type: string; sales: string; refunds: string }>(
       `SELECT p.id AS mode_of_payment_id, p.mop_name, p.mop_type,
               COALESCE((SELECT sum(m.mop_id_amount) FROM salesmgmt.sales_register_mop m JOIN salesmgmt.sales_register s ON s.business_id = m.business_id AND s.id = m.sales_register_id
-                         WHERE m.business_id = p.business_id AND m.cashier_shift_id = $2 AND m.mode_of_payment_id = p.id AND s.status = 'posted'), 0) AS sales,
+                         WHERE m.business_id = p.business_id AND m.cashier_shift_id = $2 AND m.mode_of_payment_id = p.id AND s.status = 'posted'), 0)
+              + COALESCE((SELECT sum(a.amount) FROM salesmgmt.sales_order_advance a
+                           WHERE a.business_id = p.business_id AND a.cashier_shift_id = $2 AND a.mode_of_payment_id = p.id), 0) AS sales,
               COALESCE((SELECT sum(r.mop_id_amount) FROM salesmgmt.sales_return_register_mop r JOIN salesmgmt.sales_return_register h ON h.business_id = r.business_id AND h.id = r.sales_return_register_id
-                         WHERE r.business_id = p.business_id AND r.cashier_shift_id = $2 AND r.mode_of_payment_id = p.id AND h.status = 'posted'), 0) AS refunds
+                         WHERE r.business_id = p.business_id AND r.cashier_shift_id = $2 AND r.mode_of_payment_id = p.id AND h.status = 'posted'), 0)
+              + COALESCE((SELECT sum(a.refunded_amount) FROM salesmgmt.sales_order_advance a
+                           WHERE a.business_id = p.business_id AND a.refund_shift_id = $2 AND a.mode_of_payment_id = p.id), 0) AS refunds
          FROM accounts.mode_of_payment p WHERE p.business_id = $1 AND p.mop_type NOT IN ('credit')
         ORDER BY p.mop_code`,
       { bind: [businessId, shift.id], type: QueryTypes.SELECT, transaction },

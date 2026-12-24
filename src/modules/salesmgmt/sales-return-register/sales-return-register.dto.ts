@@ -18,7 +18,11 @@ import {
   ValidateNested,
 } from 'class-validator';
 
-export const REFUND_METHODS = ['cash', 'original_mop', 'credit_note', 'bank', 'none'] as const;
+/**
+ * cash · original_mop · bank (UPI / bank transfer) · credit_note (future use) · khata (adjust in the customer's ledger:
+ * other open bills, oldest first; anything left stays as a credit note) · none.
+ */
+export const REFUND_METHODS = ['cash', 'original_mop', 'credit_note', 'bank', 'khata', 'none'] as const;
 
 export class SalesReturnLineDto {
   @ApiPropertyOptional({ format: 'uuid', description: 'Bill line being returned (copies item, lot, rate, discount and GST)' })
@@ -105,12 +109,20 @@ export class CreateSalesReturnDto {
   @IsIn(REFUND_METHODS)
   refund_method!: (typeof REFUND_METHODS)[number];
 
-  @ApiPropertyOptional({ format: 'uuid', description: 'Payment mode for bank refunds' })
+  @ApiPropertyOptional({ example: 90, description: 'Credit note validity for credit_note / khata refunds; defaults to the sales setting' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3650)
+  credit_note_validity_days?: number;
+
+  @ApiPropertyOptional({ format: 'uuid', description: 'Payment mode for bank / UPI refunds' })
   @IsOptional()
   @IsUUID()
   mode_of_payment_id?: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ description: 'UTR / transaction or transporter reference' })
   @IsOptional()
   @IsString()
   @MaxLength(50)
@@ -132,7 +144,7 @@ export class SalesReturnQueryDto {
   @ApiPropertyOptional({ enum: ['posted', 'cancelled'] }) @IsOptional() @IsIn(['posted', 'cancelled']) status?: string;
   @ApiPropertyOptional() @IsOptional() @IsDateString({ strict: true }) from?: string;
   @ApiPropertyOptional() @IsOptional() @IsDateString({ strict: true }) to?: string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(60) search?: string;
+  @ApiPropertyOptional({ description: 'Return / credit note no, bill no, customer name, phone or GSTIN' }) @IsOptional() @IsString() @MaxLength(60) search?: string;
 
   @ApiPropertyOptional({ default: 1 })
   @IsOptional()
@@ -148,4 +160,30 @@ export class SalesReturnQueryDto {
   @Min(1)
   @Max(200)
   pageSize: number = 50;
+}
+
+/** "Fetch Invoice": by bill number (as printed) or id. */
+export class ReturnInvoiceLookupQueryDto {
+  @ApiPropertyOptional({ example: 'BL/24-25/INV-1042' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  bill_num?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  sales_register_id?: string;
+}
+
+/** "Return Details" header of a new return. */
+export class ReturnContextQueryDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  location_master_id!: string;
+
+  @ApiPropertyOptional({ example: '2026-12-24' })
+  @IsOptional()
+  @IsDateString({ strict: true })
+  business_date?: string;
 }

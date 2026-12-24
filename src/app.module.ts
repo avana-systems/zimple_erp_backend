@@ -8,7 +8,7 @@ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { TransformResponseInterceptor } from './common/interceptors/transform-response.interceptor';
 import { ScheduleModule } from '@nestjs/schedule';
-import { appConfig, authConfig, databaseConfig, mediaConfig, schedulerConfig, smsConfig, validateEnv, whatsappConfig } from './config';
+import { appConfig, authConfig, databaseConfig, einvoiceConfig, mediaConfig, schedulerConfig, smsConfig, validateEnv, whatsappConfig } from './config';
 import { DatabaseModule } from './database/database.module';
 import { HealthModule } from './health/health.module';
 import { PermissionGuard } from './modules/mastercreations/employee-role-scope/permission.guard';
@@ -20,7 +20,7 @@ import { ModulesModule } from './modules/modules.module';
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,
-      load: [appConfig, databaseConfig, authConfig, smsConfig, whatsappConfig, schedulerConfig, mediaConfig],
+      load: [appConfig, databaseConfig, authConfig, einvoiceConfig, smsConfig, whatsappConfig, schedulerConfig, mediaConfig],
       validate: validateEnv,
     }),
     // Default per-IP limit (THROTTLE_LIMIT per minute, default 120); auth routes tighten it with @Throttle().

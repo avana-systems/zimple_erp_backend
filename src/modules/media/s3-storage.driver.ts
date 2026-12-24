@@ -20,9 +20,16 @@ export class S3StorageDriver implements MediaStorageDriver {
     });
   }
 
-  async save(key: string, data: Buffer, contentType: string): Promise<void> {
+  async save(key: string, data: Buffer, contentType: string, options?: { private?: boolean }): Promise<void> {
     await this.client.send(
-      new PutObjectCommand({ Bucket: this.config.bucket, Key: this.objectKey(key), Body: data, ContentType: contentType, CacheControl: CACHE_CONTROL }),
+      new PutObjectCommand({
+        Bucket: this.config.bucket,
+        Key: this.objectKey(key),
+        Body: data,
+        ContentType: contentType,
+        CacheControl: options?.private ? 'private, no-store' : CACHE_CONTROL,
+        ...(options?.private && { ServerSideEncryption: 'AES256' as const }),
+      }),
     );
   }
 

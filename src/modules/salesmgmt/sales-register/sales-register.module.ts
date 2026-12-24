@@ -20,6 +20,6 @@ import { SalesRegisterService } from './sales-register.service';
   ],
   controllers: [SalesRegisterController, PosController],
   providers: [SalesRegisterService, PosService],
-  exports: [SalesRegisterService],
+  exports: [SalesRegisterService, PosService],
 })
 export class SalesRegisterModule {}

@@ -1,9 +1,51 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsDateString, IsIn, IsNumberString, IsOptional, IsString, IsUUID, MaxLength, ValidateNested } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
+  IsBoolean,
+  IsDateString,
+  IsIn,
+  IsNumberString,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+  MinLength,
+  ValidateNested,
+} from 'class-validator';
 import { SalesLineDto } from '../sales-document/sales-document.dto';
 
-/** Create or replace a sales order (SRD 3.09-3.10); saved as draft unless post: true. */
+/** "Advance Recd": money taken against the order (not credit / credit note / loyalty points). */
+export class SalesOrderAdvanceDto {
+  @ApiProperty({ format: 'uuid', description: 'Cash, UPI, card or bank payment mode' })
+  @IsUUID()
+  mode_of_payment_id!: string;
+
+  @ApiProperty({ example: '15000.00' })
+  @IsNumberString()
+  amount!: string;
+
+  @ApiPropertyOptional({ example: 'UPI-REF-8812' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  reference_no?: string;
+
+  @ApiPropertyOptional({ format: 'uuid', description: "Till taking the money; required when sales settings require an open shift" })
+  @IsOptional()
+  @IsUUID()
+  counter_master_id?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  comments?: string;
+}
+
+/** Create or replace a sales order (SRD 3.09-3.10); saved as draft ("Hold Order") unless post: true ("Confirm Sales Order"). */
 export class SaveSalesOrderRegisterDto {
   @ApiProperty({ format: 'uuid' })
   @IsUUID()
@@ -25,10 +67,26 @@ export class SaveSalesOrderRegisterDto {
   @IsDateString({ strict: true })
   order_date?: string;
 
-  @ApiPropertyOptional({ example: '2026-12-20', description: 'Promised delivery date; reservations expire then' })
+  @ApiPropertyOptional({ example: '2026-12-20', description: 'Promised delivery date; reservations lapse at the end of this day' })
   @IsOptional()
   @IsDateString({ strict: true })
   expected_delivery_date?: string;
+
+  @ApiPropertyOptional({ example: 'MM-PO-7741', description: "CUSTOMER PO REF: the buyer's purchase order number" })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  customer_po_ref?: string;
+
+  @ApiPropertyOptional({ example: '2026-12-02' })
+  @IsOptional()
+  @IsDateString({ strict: true })
+  customer_po_date?: string;
+
+  @ApiPropertyOptional({ format: 'uuid', description: 'Import Quotation: posted quotation this order is made from (create only); lines may carry its source_line_id' })
+  @IsOptional()
+  @IsUUID()
+  source_quotation_id?: string;
 
   @ApiPropertyOptional({ format: 'uuid' })
   @IsOptional()
@@ -40,7 +98,7 @@ export class SaveSalesOrderRegisterDto {
   @IsNumberString()
   other_charges?: string;
 
-  @ApiPropertyOptional({ example: '0.00' })
+  @ApiPropertyOptional({ example: '3210.00', description: 'Order Discount (spread over the lines before GST)' })
   @IsOptional()
   @IsNumberString()
   other_discounts?: string;
@@ -51,12 +109,18 @@ export class SaveSalesOrderRegisterDto {
   @MaxLength(1000)
   comments?: string;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ default: false, description: 'Confirm (F8): post and reserve stock' })
   @IsOptional()
   @IsBoolean()
   post?: boolean;
 
-  @ApiProperty({ type: [SalesLineDto] })
+  @ApiPropertyOptional({ type: SalesOrderAdvanceDto, description: 'Advance received with this save (recorded once per call)' })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => SalesOrderAdvanceDto)
+  advance?: SalesOrderAdvanceDto;
+
+  @ApiProperty({ type: [SalesLineDto], description: 'Lines without item_sale_rate are priced from the item tiers for their quantity' })
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(500)
@@ -65,8 +129,83 @@ export class SaveSalesOrderRegisterDto {
   lines!: SalesLineDto[];
 }
 
+/** Order Summary preview; order_id = the draft being edited (its own reservations and advances count). */
+export class PreviewSalesOrderRegisterDto extends SaveSalesOrderRegisterDto {
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  order_id?: string;
+}
+
 export class ConvertSalesOrderRegisterDto {
   @ApiProperty({ enum: ['sales_proforma', 'sales_delivery_challan'] })
   @IsIn(['sales_proforma', 'sales_delivery_challan'])
   to!: 'sales_quotation' | 'sales_order' | 'sales_proforma' | 'sales_delivery_challan';
+}
+
+export class SalesOrderContextQueryDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  location_master_id!: string;
+
+  @ApiPropertyOptional({ example: '2026-12-24' })
+  @IsOptional()
+  @IsDateString({ strict: true })
+  order_date?: string;
+
+  @ApiPropertyOptional({ format: 'uuid', description: 'Selected customer: adds the credit panel (limit, outstanding, open orders, available)' })
+  @IsOptional()
+  @IsUUID()
+  customer_master_id?: string;
+}
+
+export class SalesOrderAvailabilityQueryDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  location_master_id!: string;
+
+  @ApiProperty({ description: 'Comma-separated item ids (up to 200)', example: 'uuid1,uuid2' })
+  @Transform(({ value }) => (Array.isArray(value) ? value : String(value ?? '').split(',')).map((v: string) => v.trim()).filter(Boolean))
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(200)
+  @IsUUID('all', { each: true })
+  item_ids!: string[];
+
+  @ApiPropertyOptional({ format: 'uuid', description: "Order being edited: its own reservations count as available to it" })
+  @IsOptional()
+  @IsUUID()
+  exclude_order_id?: string;
+}
+
+export class ImportQuotationQueryDto {
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  customer_master_id?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  location_master_id?: string;
+
+  @ApiPropertyOptional({ description: 'Quotation number, customer name or reference' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  search?: string;
+}
+
+/** Pays back the whole unadjusted balance of one advance receipt, in the mode it was received. */
+export class RefundSalesOrderAdvanceDto {
+  @ApiPropertyOptional({ format: 'uuid', description: 'Till paying it out; required when sales settings require an open shift' })
+  @IsOptional()
+  @IsUUID()
+  counter_master_id?: string;
+
+  @ApiProperty({ example: 'Order cancelled by customer' })
+  @IsString()
+  @MinLength(3)
+  @MaxLength(500)
+  reason!: string;
 }

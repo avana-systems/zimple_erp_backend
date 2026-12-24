@@ -180,6 +180,12 @@ export class SalesRegisterModel extends BusinessBaseModel<ISalesRegister, ISales
   @Column({ type: DataType.DATE, allowNull: true })
   declare eway_bill_date: Date | null;
 
+  @Column({ type: DataType.DATE, allowNull: true })
+  declare irn_cancelled_at: Date | null;
+
+  @Column({ type: DataType.TEXT, allowNull: true })
+  declare irn_cancel_reason: string | null;
+
   @Column({ type: DataType.TEXT, allowNull: true })
   declare status: string;
 
