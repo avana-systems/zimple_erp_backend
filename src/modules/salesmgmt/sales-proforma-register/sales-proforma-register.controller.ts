@@ -21,6 +21,7 @@ export class SalesProformaRegisterController {
 
   @Get(':id')
   @RequirePermission('salesmgmt.proforma.view')
+  @ApiOperation({ summary: 'Get a proforma invoice with lines' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.documents.getDetail(user.businessId, id);
   }

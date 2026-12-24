@@ -12,6 +12,7 @@ export class DayEndClosingController {
 
   @Get()
   @RequirePermission('salesmgmt.report.view')
+  @ApiOperation({ summary: 'List day-end closings by location and date' })
   list(@CurrentUser() user: BusinessAuthUser, @Query() query: DayEndQueryDto) {
     return this.days.list(user.businessId, query);
   }
@@ -25,6 +26,7 @@ export class DayEndClosingController {
 
   @Get(':id')
   @RequirePermission('salesmgmt.report.view')
+  @ApiOperation({ summary: 'Get a day-end closing with its snapshot totals' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.days.get(user.businessId, id);
   }

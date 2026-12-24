@@ -21,6 +21,7 @@ export class SalesDeliveryChallanRegisterController {
 
   @Get(':id')
   @RequirePermission('salesmgmt.challan.view')
+  @ApiOperation({ summary: 'Get a delivery challan with lines (HSN, unit, lots)' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.documents.getDetail(user.businessId, id);
   }

@@ -12,12 +12,14 @@ export class BarcodeLabelTemplateController {
 
   @Get()
   @RequirePermission('inventorymgmt.price_tag.print')
+  @ApiOperation({ summary: 'List barcode label templates' })
   list(@CurrentUser() user: BusinessAuthUser) {
     return this.templates.list(user.businessId);
   }
 
   @Get(':id')
   @RequirePermission('inventorymgmt.price_tag.print')
+  @ApiOperation({ summary: 'Get a barcode label template (layout, fields, size)' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.templates.get(user.businessId, id);
   }
@@ -31,6 +33,7 @@ export class BarcodeLabelTemplateController {
 
   @Patch(':id')
   @RequirePermission('inventorymgmt.label.manage')
+  @ApiOperation({ summary: 'Update a barcode label template' })
   update(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateLabelTemplateDto) {
     return this.templates.update(user, id, dto);
   }

@@ -2,7 +2,9 @@ import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { Sequelize } from 'sequelize-typescript';
 import { AppModule } from './app.module';
+import { finalizeOpenApi } from './common/swagger/openapi-finalize';
 import { AppConfig } from './config/app.config';
 
 async function bootstrap(): Promise<void> {
@@ -30,7 +32,7 @@ async function bootstrap(): Promise<void> {
       .addBearerAuth()
       .build();
 
-    SwaggerModule.setup('docs', app, SwaggerModule.createDocument(app, config));
+    SwaggerModule.setup('docs', app, finalizeOpenApi(SwaggerModule.createDocument(app, config), app.get(Sequelize)));
   }
 
   await app.listen(appConfig.port);

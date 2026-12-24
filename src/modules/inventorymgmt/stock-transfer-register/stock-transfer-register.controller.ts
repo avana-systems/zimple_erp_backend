@@ -20,6 +20,7 @@ export class StockTransferRegisterController {
 
   @Get(':id')
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'Get a stock transfer with its lines' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.transfers.getDetail(user.businessId, id);
   }
@@ -33,6 +34,7 @@ export class StockTransferRegisterController {
 
   @Put(':id')
   @RequirePermission('inventorymgmt.transfer.manage')
+  @ApiOperation({ summary: 'Replace a draft stock transfer' })
   replace(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SaveStockTransferDto) {
     return this.transfers.replace(user, id, dto);
   }

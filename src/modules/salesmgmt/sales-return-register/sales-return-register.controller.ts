@@ -80,6 +80,7 @@ export class SalesReturnRegisterController {
 
   @Get('sales-returns/:id')
   @RequirePermission('salesmgmt.return.view')
+  @ApiOperation({ summary: 'Get a sales return with lines and refunds' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.returns.getDetail(user.businessId, id);
   }

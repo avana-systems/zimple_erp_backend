@@ -20,6 +20,7 @@ export class StockVoucherController {
 
   @Get(':id')
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'Get a stock voucher with its lines' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.vouchers.getDetail(user.businessId, id);
   }
@@ -33,12 +34,14 @@ export class StockVoucherController {
 
   @Post(':id/post')
   @RequirePermission('inventorymgmt.voucher.manage')
+  @ApiOperation({ summary: 'Post a stock voucher (moves stock)' })
   post(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.vouchers.post(user, id);
   }
 
   @Post(':id/cancel')
   @RequirePermission('inventorymgmt.voucher.manage')
+  @ApiOperation({ summary: 'Cancel a stock voucher (reverses stock if posted)' })
   cancel(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelDocumentDto) {
     return this.vouchers.cancel(user, id, dto);
   }

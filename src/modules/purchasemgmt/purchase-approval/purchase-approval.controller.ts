@@ -12,6 +12,7 @@ export class PurchaseApprovalController {
 
   @Get('purchase-approval-rules')
   @RequirePermission('purchasemgmt.approval.manage')
+  @ApiOperation({ summary: 'List purchase approval rules (document type, amount threshold, approver)' })
   listRules(@CurrentUser() user: BusinessAuthUser) {
     return this.approvals.listRules(user.businessId);
   }
@@ -25,6 +26,7 @@ export class PurchaseApprovalController {
 
   @Patch('purchase-approval-rules/:id')
   @RequirePermission('purchasemgmt.approval.manage')
+  @ApiOperation({ summary: 'Update a purchase approval rule' })
   updateRule(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateApprovalRuleDto) {
     return this.approvals.updateRule(user, id, dto);
   }
@@ -45,12 +47,14 @@ export class PurchaseApprovalController {
 
   @Post('purchase-approvals/:id/approve')
   @RequirePermission('purchasemgmt.approval.manage')
+  @ApiOperation({ summary: 'Approve a pending purchase approval request' })
   approve(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: DecideApprovalDto) {
     return this.approvals.decide(user, id, 'approved', dto);
   }
 
   @Post('purchase-approvals/:id/reject')
   @RequirePermission('purchasemgmt.approval.manage')
+  @ApiOperation({ summary: 'Reject a pending purchase approval request' })
   reject(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: DecideApprovalDto) {
     return this.approvals.decide(user, id, 'rejected', dto);
   }

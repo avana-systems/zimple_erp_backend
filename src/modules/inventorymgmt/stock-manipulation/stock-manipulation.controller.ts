@@ -20,6 +20,7 @@ export class StockManipulationController {
 
   @Get(':id')
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'Get a stock adjustment with its lines' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.adjustments.get(user.businessId, id);
   }

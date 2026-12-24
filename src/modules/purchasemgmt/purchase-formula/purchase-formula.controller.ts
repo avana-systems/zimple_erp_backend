@@ -12,6 +12,7 @@ export class PurchaseFormulaController {
 
   @Get()
   @RequirePermission('purchasemgmt.formula.manage')
+  @ApiOperation({ summary: 'List purchase formulas (markup / markdown pricing rules for new lots)' })
   list(@CurrentUser() user: BusinessAuthUser) {
     return this.formulas.list(user.businessId);
   }
@@ -25,6 +26,7 @@ export class PurchaseFormulaController {
 
   @Get(':id')
   @RequirePermission('purchasemgmt.formula.manage')
+  @ApiOperation({ summary: 'Get a purchase formula' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.formulas.get(user.businessId, id);
   }
@@ -38,6 +40,7 @@ export class PurchaseFormulaController {
 
   @Patch(':id')
   @RequirePermission('purchasemgmt.formula.manage')
+  @ApiOperation({ summary: 'Update a purchase formula' })
   update(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdatePurchaseFormulaDto) {
     return this.formulas.update(user, id, dto);
   }

@@ -13,6 +13,7 @@ export class PhysicalStockTakingController {
 
   @Get()
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'List physical stock counts' })
   list(@CurrentUser() user: BusinessAuthUser, @Query() query: PhysicalStockTakingQueryDto) {
     return this.counts.list(user.businessId, query);
   }
@@ -40,6 +41,7 @@ export class PhysicalStockTakingController {
 
   @Delete(':id/lines/:lineId')
   @RequirePermission('inventorymgmt.stock_take.manage')
+  @ApiOperation({ summary: 'Remove a counted line from an open stock count' })
   removeLine(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Param('lineId', ParseUUIDPipe) lineId: string) {
     return this.counts.removeLine(user, id, lineId);
   }

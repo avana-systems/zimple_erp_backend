@@ -102,6 +102,7 @@ export class SalesQuotationRegisterController {
 
   @Get(':id')
   @RequirePermission('salesmgmt.quotation.view')
+  @ApiOperation({ summary: 'Get a quotation with lines, customer contact, salesperson, GST by rate and lifecycle status' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.documents.getDetail(user.businessId, id);
   }

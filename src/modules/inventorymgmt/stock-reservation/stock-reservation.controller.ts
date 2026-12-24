@@ -19,6 +19,7 @@ export class StockReservationController {
 
   @Get('stock-reservations')
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'List stock reservations (filter by location, item, source document, status)' })
   list(@CurrentUser() user: BusinessAuthUser, @Query() query: ReservationQueryDto) {
     return this.reservations.list(user.businessId, query);
   }
@@ -32,6 +33,7 @@ export class StockReservationController {
 
   @Post('stock-reservations/:id/release')
   @RequirePermission('inventorymgmt.reservation.manage')
+  @ApiOperation({ summary: 'Release an active stock reservation' })
   release(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.reservations.release(user, id);
   }

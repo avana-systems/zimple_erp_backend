@@ -19,6 +19,7 @@ export class SalesSettingController {
 
   @Patch()
   @RequirePermission('salesmgmt.master.manage')
+  @ApiOperation({ summary: 'Update sales settings (pricing, discounts, rounding, numbering, shifts, scale labels, quotations)' })
   update(@CurrentUser() user: BusinessAuthUser, @Body() dto: UpdateSalesSettingDto) {
     return this.settings.update(user, dto);
   }

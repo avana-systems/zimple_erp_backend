@@ -20,6 +20,7 @@ export class OpeningStockController {
 
   @Get(':id')
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'Get an opening stock entry with its lines' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.openings.get(user.businessId, id);
   }

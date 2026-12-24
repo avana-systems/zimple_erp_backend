@@ -19,6 +19,7 @@ export class SalesBillPendingController {
 
   @Get(':ref')
   @RequirePermission('salesmgmt.bill.create')
+  @ApiOperation({ summary: 'Recall a held bill: header, lines and `bill` ready for preview / save' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('ref', ParseUUIDPipe) ref: string) {
     return this.held.get(user.businessId, ref);
   }

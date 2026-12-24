@@ -12,6 +12,7 @@ export class SupplierQuotationRegisterController {
 
   @Get()
   @RequirePermission('purchasemgmt.quotation.view')
+  @ApiOperation({ summary: 'List supplier quotations' })
   list(@CurrentUser() user: BusinessAuthUser, @Query() query: SupplierQuotationQueryDto) {
     return this.quotations.list(user.businessId, query);
   }
@@ -25,12 +26,14 @@ export class SupplierQuotationRegisterController {
 
   @Get(':id')
   @RequirePermission('purchasemgmt.quotation.view')
+  @ApiOperation({ summary: 'Get a supplier quotation with its lines' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.quotations.getDetail(user.businessId, id);
   }
 
   @Post()
   @RequirePermission('purchasemgmt.quotation.manage')
+  @ApiOperation({ summary: 'Record a supplier quotation' })
   create(@CurrentUser() user: BusinessAuthUser, @Body() dto: CreateSupplierQuotationDto) {
     return this.quotations.create(user, dto);
   }
@@ -44,6 +47,7 @@ export class SupplierQuotationRegisterController {
 
   @Post(':id/reject')
   @RequirePermission('purchasemgmt.quotation.manage')
+  @ApiOperation({ summary: 'Reject a supplier quotation' })
   reject(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.quotations.reject(user, id);
   }

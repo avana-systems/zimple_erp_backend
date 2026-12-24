@@ -33,6 +33,7 @@ export class ItemClubController {
 
   @Delete(':masterId/members/:memberId')
   @RequirePermission('inventorymgmt.item.manage')
+  @ApiOperation({ summary: 'Remove a member item from a product club' })
   removeMember(@CurrentUser() user: BusinessAuthUser, @Param('masterId', ParseUUIDPipe) masterId: string, @Param('memberId', ParseUUIDPipe) memberId: string) {
     return this.clubs.removeMember(user, masterId, memberId);
   }

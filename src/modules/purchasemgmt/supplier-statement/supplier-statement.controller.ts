@@ -26,18 +26,21 @@ export class SupplierStatementController {
 
   @Get('supplier-reconciliations')
   @RequirePermission('purchasemgmt.payment.view')
+  @ApiOperation({ summary: 'List supplier statement reconciliations' })
   list(@CurrentUser() user: BusinessAuthUser, @Query() query: ReconciliationQueryDto) {
     return this.statements.listReconciliations(user.businessId, query);
   }
 
   @Get('supplier-reconciliations/:id')
   @RequirePermission('purchasemgmt.payment.view')
+  @ApiOperation({ summary: 'Get a supplier statement reconciliation with matched and unmatched entries' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.statements.getReconciliation(user.businessId, id);
   }
 
   @Post('supplier-reconciliations/:id/reconciled')
   @RequirePermission('purchasemgmt.payment.manage')
+  @ApiOperation({ summary: 'Mark a supplier statement as reconciled' })
   markReconciled(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.statements.markReconciled(user, id);
   }

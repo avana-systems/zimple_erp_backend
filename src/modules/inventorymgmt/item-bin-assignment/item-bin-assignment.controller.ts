@@ -19,12 +19,14 @@ export class ItemBinAssignmentController {
 
   @Put()
   @RequirePermission('inventorymgmt.bin.manage')
+  @ApiOperation({ summary: 'Assign an item to a bin at a location (replaces its current assignment there)' })
   assign(@CurrentUser() user: BusinessAuthUser, @Body() dto: AssignBinDto) {
     return this.bins.assign(user, dto);
   }
 
   @Delete(':id')
   @RequirePermission('inventorymgmt.bin.manage')
+  @ApiOperation({ summary: 'Remove an item-to-bin assignment' })
   remove(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.bins.remove(user, id);
   }

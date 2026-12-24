@@ -13,12 +13,14 @@ export class PurchaseRequisitionRegisterController {
 
   @Get()
   @RequirePermission('purchasemgmt.requisition.view')
+  @ApiOperation({ summary: 'List purchase requisitions' })
   list(@CurrentUser() user: BusinessAuthUser, @Query() query: RequisitionQueryDto) {
     return this.requisitions.list(user.businessId, query);
   }
 
   @Get(':id')
   @RequirePermission('purchasemgmt.requisition.view')
+  @ApiOperation({ summary: 'Get a purchase requisition with its lines' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.requisitions.getDetail(user.businessId, id);
   }
@@ -32,12 +34,14 @@ export class PurchaseRequisitionRegisterController {
 
   @Put(':id')
   @RequirePermission('purchasemgmt.requisition.manage')
+  @ApiOperation({ summary: 'Replace a draft purchase requisition' })
   replace(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SaveRequisitionDto) {
     return this.requisitions.replace(user, id, dto);
   }
 
   @Post(':id/submit')
   @RequirePermission('purchasemgmt.requisition.manage')
+  @ApiOperation({ summary: 'Submit a draft requisition for approval' })
   submit(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.requisitions.submit(user, id);
   }
@@ -51,6 +55,7 @@ export class PurchaseRequisitionRegisterController {
 
   @Post(':id/reject')
   @RequirePermission('purchasemgmt.approval.manage')
+  @ApiOperation({ summary: 'Reject a submitted requisition' })
   reject(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: RejectRequisitionDto) {
     return this.requisitions.reject(user, id, dto);
   }
@@ -64,6 +69,7 @@ export class PurchaseRequisitionRegisterController {
 
   @Post(':id/cancel')
   @RequirePermission('purchasemgmt.requisition.manage')
+  @ApiOperation({ summary: 'Cancel a purchase requisition' })
   cancel(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelDocumentDto) {
     return this.requisitions.cancel(user, id, dto);
   }

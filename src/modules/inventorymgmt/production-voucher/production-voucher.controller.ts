@@ -14,12 +14,14 @@ export class ProductionVoucherController {
   @Get('item-boms')
   @RequirePermission('inventorymgmt.stock.view')
   @ApiQuery({ name: 'finished_item_master_id', required: false })
+  @ApiOperation({ summary: 'List bills of materials' })
   listBoms(@CurrentUser() user: BusinessAuthUser, @Query('finished_item_master_id') finishedItemId?: string) {
     return this.production.listBoms(user.businessId, finishedItemId);
   }
 
   @Get('item-boms/:id')
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'Get a bill of materials with its components' })
   getBom(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.production.getBom(user.businessId, id);
   }
@@ -33,18 +35,21 @@ export class ProductionVoucherController {
 
   @Put('item-boms/:id')
   @RequirePermission('inventorymgmt.production.manage')
+  @ApiOperation({ summary: 'Replace a bill of materials (output item, yield, components)' })
   updateBom(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SaveBomDto) {
     return this.production.saveBom(user, id, dto);
   }
 
   @Get('production-vouchers')
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'List production vouchers' })
   list(@CurrentUser() user: BusinessAuthUser, @Query() query: ProductionQueryDto) {
     return this.production.list(user.businessId, query);
   }
 
   @Get('production-vouchers/:id')
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'Get a production voucher with consumed and produced lines' })
   get(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.production.getDetail(user.businessId, id);
   }
@@ -65,6 +70,7 @@ export class ProductionVoucherController {
 
   @Post('production-vouchers/:id/cancel')
   @RequirePermission('inventorymgmt.production.manage')
+  @ApiOperation({ summary: 'Cancel a production voucher (reverses its stock movements)' })
   cancel(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelDocumentDto) {
     return this.production.cancel(user, id, dto);
   }

@@ -12,6 +12,7 @@ export class ItemReorderLevelController {
 
   @Get()
   @RequirePermission('inventorymgmt.stock.view')
+  @ApiOperation({ summary: 'List reorder levels (min / max / reorder qty per item and location)' })
   list(@CurrentUser() user: BusinessAuthUser, @Query() query: ReorderLevelQueryDto) {
     return this.levels.list(user.businessId, query);
   }
@@ -25,6 +26,7 @@ export class ItemReorderLevelController {
 
   @Delete(':id')
   @RequirePermission('inventorymgmt.item.manage')
+  @ApiOperation({ summary: 'Delete a reorder level' })
   remove(@CurrentUser() user: BusinessAuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.levels.remove(user, id);
   }
